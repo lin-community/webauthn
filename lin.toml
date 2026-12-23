@@ -1,7 +1,7 @@
 [package]
 name = "webauthn"
-version = "0.1.0"
-lin = ">=0.20.0"
+version = "0.2.0"
+lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin W3C WebAuthn Level 2/3 (Passkeys / FIDO2) server-side verification library supporting ES256, EdDSA, and RS256."
 description_zh = "纯 Lin 实现的 W3C WebAuthn Level 2/3（Passkeys / FIDO2）服务端验证库，支持 ES256、EdDSA 与 RS256。"

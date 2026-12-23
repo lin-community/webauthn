@@ -5,8 +5,8 @@
 //! single-use enforcement, and attestation trust policy before production use.
 
 import msgpack
+import std.crypto
 import std.encoding
-import std.hash
 import std.json
 import std.rand
 
@@ -51,7 +51,7 @@ pub fun VerifyClientData(clientDataJson: String, expectedType: String, expectedC
 		}
 		.None => return .Err(WebAuthnError.New(.InvalidChallenge, "clientData missing type field"))
 	}
-	if !ConstantTimeEqual(actualType.Bytes(), expectedType.Bytes()) {
+	if !crypto.ConstantTimeEq(actualType.Bytes(), expectedType.Bytes()) {
 		return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.type mismatch"))
 	}
 
@@ -62,7 +62,7 @@ pub fun VerifyClientData(clientDataJson: String, expectedType: String, expectedC
 		}
 		.None => return .Err(WebAuthnError.New(.InvalidChallenge, "clientData missing challenge field"))
 	}
-	if !ConstantTimeEqual(actualChallenge.Bytes(), expectedChallenge.Bytes()) {
+	if !crypto.ConstantTimeEq(actualChallenge.Bytes(), expectedChallenge.Bytes()) {
 		return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.challenge mismatch"))
 	}
 
@@ -91,7 +91,7 @@ pub fun VerifyClientData(clientDataJson: String, expectedType: String, expectedC
 	var i: I64 = 0
 	for i < expectedOrigins.Len() {
 		let candidate = expectedOrigins[i]
-		if candidate.Len() > 0 && ConstantTimeEqual(actualOrigin.Bytes(), candidate.Bytes()) {
+		if candidate.Len() > 0 && crypto.ConstantTimeEq(actualOrigin.Bytes(), candidate.Bytes()) {
 			originMatched = true
 		}
 		i += 1
@@ -182,7 +182,7 @@ fun VerifyPackedAttestation(attStmt: List[struct(msgpack.Value, msgpack.Value)],
 		return .Err(WebAuthnError.New(.BadSignature, "packed attestation signature length invalid"))
 	}
 
-	let clientHash = hash.Sha256(clientDataJson.Bytes())
+	let clientHash = crypto.Sha256(clientDataJson.Bytes())
 	let signedData = ConcatSliceAndDigest(authDataBytes, clientHash.AsSlice())
 
 	if hasX5c {
@@ -361,7 +361,7 @@ pub fun FinishAssertion(cfg: WebAuthnConfig, expectedChallenge: String, cred: St
 		return .Err(WebAuthnError.New(.BadSignature, "stored credential alg does not match COSE public key alg"))
 	}
 
-	let clientHash = hash.Sha256(clientDataJson.Bytes())
+	let clientHash = crypto.Sha256(clientDataJson.Bytes())
 	let signedData = ConcatSliceAndDigest(authData, clientHash.AsSlice())
 	let sigList = ListFromSlice(signature)
 	try VerifyParsedCoseSignature(credKey, signedData, sigList)

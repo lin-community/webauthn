@@ -59,20 +59,6 @@ pub struct ParsedAuthData {
 	pub publicKeyCose: List[U8]
 }
 
-/// Constant-time byte slice equality check without early return on content mismatch.
-fun ConstantTimeEqual(a: Slice[U8], b: Slice[U8]) -> Bool {
-	let lenA = a.Len()
-	let lenB = b.Len()
-	var diff: U8 = if lenA == lenB { 0u8 } else { 1u8 }
-	let n = if lenA < lenB { lenA } else { lenB }
-	var i: I64 = 0
-	for i < n {
-		diff = diff | a[i] ^ b[i]
-		i += 1
-	}
-	diff == 0u8
-}
-
 fun ListFromSlice(s: Slice[U8]) -> List[U8] {
 	let n = s.Len()
 	let out = List[U8].WithCapacity(n)

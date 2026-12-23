@@ -1,7 +1,7 @@
 //! W3C WebAuthn `authenticatorData` binary parser and RP ID hash verifier.
 
 import msgpack
-import std.hash
+import std.crypto
 
 /// Parses raw WebAuthn `authenticatorData` bytes according to W3C WebAuthn §6.1.
 ///
@@ -96,6 +96,6 @@ pub fun ParseAuthData(raw: Slice[U8]) -> ParsedAuthData ! WebAuthnError {
 /// Computes `SHA-256(rpId)` and compares it in constant time to `rpIdHash`.
 fun VerifyRpIdHash(rpId: String, rpIdHash: Slice[U8]) -> Bool {
 	if rpId.Len() == 0 || rpIdHash.Len() != 32 { return false }
-	let digest = hash.Sha256(rpId.Bytes())
-	ConstantTimeEqual(digest.AsSlice(), rpIdHash)
+	let digest = crypto.Sha256(rpId.Bytes())
+	crypto.ConstantTimeEq(digest.AsSlice(), rpIdHash)
 }
