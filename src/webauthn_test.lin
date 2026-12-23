@@ -1,0 +1,521 @@
+@file:When(BuildTarget.IS_TEST)
+
+import asn1
+import crypto
+import msgpack
+import std.encoding
+import std.hash
+import std.testing
+
+fun TestBuildCoseEd25519(pub32: List[U8]) -> List[U8] {
+	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Int(1), msgpack.Value.Int(1)), .(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_EDDSA)), .(msgpack.Value.Int(-1), msgpack.Value.Int(6)), .(msgpack.Value.Int(-2), msgpack.Value.Bin(pub32))]
+	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
+		.Ok(bs) => bs
+		.Err(e) => panic ("encode ed25519 cose: " + e)
+	}
+}
+
+fun TestBuildCoseEs256(pub65: List[U8]) -> List[U8] {
+	let x = ListFromSlice(pub65.AsSlice()[1..33])
+	let y = ListFromSlice(pub65.AsSlice()[33..65])
+	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Int(1), msgpack.Value.Int(2)), .(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_ES256)), .(msgpack.Value.Int(-1), msgpack.Value.Int(1)), .(msgpack.Value.Int(-2), msgpack.Value.Bin(x)), .(msgpack.Value.Int(-3), msgpack.Value.Bin(y))]
+	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
+		.Ok(bs) => bs
+		.Err(e) => panic ("encode es256 cose: " + e)
+	}
+}
+
+fun TestBuildCoseRs256(modulus: List[U8], exponent: List[U8]) -> List[U8] {
+	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Int(1), msgpack.Value.Int(3)), .(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_RS256)), .(msgpack.Value.Int(-1), msgpack.Value.Bin(modulus)), .(msgpack.Value.Int(-2), msgpack.Value.Bin(exponent))]
+	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
+		.Ok(bs) => bs
+		.Err(e) => panic ("encode rs256 cose: " + e)
+	}
+}
+
+fun TestPushBeU32(out: List[U8], v: U32) {
+	out.Push((v >> 24u32 & 0xFFu32) as U8)
+	out.Push((v >> 16u32 & 0xFFu32) as U8)
+	out.Push((v >> 8u32 & 0xFFu32) as U8)
+	out.Push((v & 0xFFu32) as U8)
+}
+
+fun TestBuildAuthDataMinimal(rpId: String, flags: U8, signCount: U32) -> List[U8] {
+	let rpHash = hash.Sha256(rpId.Bytes())
+	let out = List[U8].WithCapacity(37)
+	out.AppendSlice(rpHash.AsSlice())
+	out.Push(flags)
+	TestPushBeU32(out, signCount)
+	out
+}
+
+fun TestBuildAuthDataAttested(rpId: String, flags: U8, signCount: U32, credId: Slice[U8], coseKey: Slice[U8]) -> List[U8] {
+	let rpHash = hash.Sha256(rpId.Bytes())
+	let out = List[U8].WithCapacity(37 + 16 + 2 + credId.Len() + coseKey.Len())
+	out.AppendSlice(rpHash.AsSlice())
+	out.Push(flags)
+	TestPushBeU32(out, signCount)
+	var i: I64 = 0
+	for i < 16 {
+		out.Push(0xAAu8)
+		i += 1
+	}
+	let cidLen = credId.Len() as U16
+	out.Push((cidLen >> 8u16 & 0xFFu16) as U8)
+	out.Push((cidLen & 0xFFu16) as U8)
+	out.AppendSlice(credId)
+	out.AppendSlice(coseKey)
+	out
+}
+
+fun TestBuildAttestationObj(fmt: String, attStmt: List[struct(msgpack.Value, msgpack.Value)], authData: List[U8]) -> List[U8] {
+	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("fmt"), msgpack.Value.Str(fmt)), .(msgpack.Value.Str("attStmt"), msgpack.Value.Map(attStmt)), .(msgpack.Value.Str("authData"), msgpack.Value.Bin(authData))]
+	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
+		.Ok(bs) => bs
+		.Err(e) => panic ("encode attestationObject: " + e)
+	}
+}
+
+fun TestMakeClientData(typ: String, challenge: String, origin: String) -> String {
+	"{\"type\":\"" + typ + "\",\"challenge\":\"" + challenge + "\",\"origin\":\"" + origin + "\",\"crossOrigin\":false}"
+}
+
+fun TestMakeEd25519KeyPair(seedByte: U8) -> crypto.Ed25519KeyPair {
+	let seed = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		seed.Push((seedByte as I64 + i * 7 & 0xFF) as U8)
+		i += 1
+	}
+	match crypto.Ed25519KeyPairFromSeed(seed) {
+		.Ok(kp) => kp
+		.Err(e) => panic ("ed25519 keygen: " + e)
+	}
+}
+
+fun TestEd25519SignData(kp: crypto.Ed25519KeyPair, authData: Slice[U8], clientDataJson: String) -> List[U8] {
+	let ch = hash.Sha256(clientDataJson.Bytes())
+	let msg = ConcatSliceAndDigest(authData, ch.AsSlice())
+	match kp.Sign(msg) {
+		.Ok(sig) => sig
+		.Err(e) => panic ("ed25519 sign: " + e)
+	}
+}
+
+fun TestMustHex(t: ^testing.Test, hexStr: String) -> List[U8] {
+	match encoding.HexDecode(hexStr) {
+		.Ok(bs) => bs
+		.Err(e) => {
+			t.Fail("hex decode failed: " + e.ToString())
+			[]
+		}
+	}
+}
+
+fun TestBuildEd25519SpkiDer(pub32: Slice[U8]) -> List[U8] {
+	let oidTlv = match asn1.EncodeOidTlv(asn1.OID_ED25519) {
+		.Ok(v) => v
+		.Err(e) => panic ("oid encode: " + e.ToString())
+	}
+	let algSeq = asn1.EncodeSequence(oidTlv.AsSlice())
+	let keyBits = asn1.EncodeBitString(pub32, 0u8)
+	let body = List[U8].WithCapacity(algSeq.Len() + keyBits.Len())
+	body.AppendSlice(algSeq.AsSlice())
+	body.AppendSlice(keyBits.AsSlice())
+	asn1.EncodeSequence(body.AsSlice())
+}
+
+// WORKAROUND(lin): see C19 — keep concurrent --race test first in the test file.
+@Test
+fun TestConcurrentVerificationRace(t: ^testing.Test) {
+	let kp = TestMakeEd25519KeyPair(0x11u8)
+	let cose = TestBuildCoseEd25519(kp.PublicKey())
+	let credId: List[U8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+	let cred = StoredCredential{
+		credentialId: credId
+		publicKeyCose: cose
+		signCount: 1u32
+		alg: COSE_ALG_EDDSA
+	}
+	let origin = "https://app.example.com"
+	let challenge = "dGhpcy1pcy1hLXRlc3QtY2hhbGxlbmdlLTMyLWJ5dGVz"
+	let cfg = WebAuthnConfig{
+		rpId: "app.example.com"
+		rpName: "Example App"
+		expectedOrigins: [origin]
+		requireUserVerification: true
+	}
+	let clientData = TestMakeClientData("webauthn.get", challenge, origin)
+	let authData = TestBuildAuthDataMinimal("app.example.com", FLAG_UP | FLAG_UV, 2u32)
+	let sig = TestEd25519SignData(kp, authData.AsSlice(), clientData)
+
+	let h0 = spawn {
+		var okCount: I64 = 0
+		var i: I64 = 0
+		for i < 200 {
+			match FinishAssertion(cfg, challenge, cred, clientData, authData.AsSlice(), sig.AsSlice()) {
+				.Ok(nc) => if nc == 2u32 {
+					okCount += 1
+				}
+				.Err(_) => {}
+			}
+			i += 1
+		}
+		okCount
+	}
+	let h1 = spawn {
+		var okCount: I64 = 0
+		var i: I64 = 0
+		for i < 200 {
+			match FinishAssertion(cfg, challenge, cred, clientData, authData.AsSlice(), sig.AsSlice()) {
+				.Ok(nc) => if nc == 2u32 {
+					okCount += 1
+				}
+				.Err(_) => {}
+			}
+			i += 1
+		}
+		okCount
+	}
+	let h2 = spawn {
+		var okCount: I64 = 0
+		var i: I64 = 0
+		for i < 200 {
+			match ParseAuthData(authData.AsSlice()) {
+				.Ok(p) => if p.signCount == 2u32 {
+					okCount += 1
+				}
+				.Err(_) => {}
+			}
+			i += 1
+		}
+		okCount
+	}
+	let h3 = spawn {
+		var okCount: I64 = 0
+		var i: I64 = 0
+		for i < 200 {
+			match VerifyClientData(clientData, "webauthn.get", challenge, cfg.expectedOrigins) {
+				.Ok(_) => {
+					okCount += 1
+				}
+				.Err(_) => {}
+			}
+			i += 1
+		}
+		okCount
+	}
+
+	t.Equal(h0.Join(), 200)
+	t.Equal(h1.Join(), 200)
+	t.Equal(h2.Join(), 200)
+	t.Equal(h3.Join(), 200)
+}
+
+@Test
+fun TestGenerateChallengeFormatAndUniqueness(t: ^testing.Test) {
+	let c1 = match GenerateChallenge() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let c2 = match GenerateChallenge() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(c1.Len(), 43)
+	t.Equal(c2.Len(), 43)
+	t.Assert(c1 != c2, "two generated challenges must differ")
+	match encoding.Base64UrlDecode(c1) {
+		.Ok(raw) => t.Equal(raw.Len(), 32)
+		.Err(e) => t.Fail("challenge not valid Base64URL: " + e.ToString())
+	}
+}
+
+@Test
+fun TestParseAuthDataVariants(t: ^testing.Test) {
+	// 1. Minimal 37-byte assertion authData
+	let minAd = TestBuildAuthDataMinimal("example.com", FLAG_UP | FLAG_UV, 0x01020304u32)
+	match ParseAuthData(minAd.AsSlice()) {
+		.Ok(p) => {
+			t.Equal(p.rpIdHash.Len(), 32)
+			t.Equal(p.flags as I64, (FLAG_UP | FLAG_UV) as I64)
+			t.Equal(p.signCount as I64, 0x01020304)
+			t.Equal(p.credentialId.Len(), 0)
+			t.Equal(p.publicKeyCose.Len(), 0)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 2. Attested credential data + extension map
+	let kp = TestMakeEd25519KeyPair(0x22u8)
+	let cose = TestBuildCoseEd25519(kp.PublicKey())
+	let credId: List[U8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+	let extMap: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("credProps"), msgpack.Value.Bool(true))]
+	let extBytes = match msgpack.EncodeCbor(msgpack.Value.Map(extMap)) {
+		.Ok(bs) => bs
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let adWithExt = TestBuildAuthDataAttested("example.com", FLAG_UP | FLAG_AT | FLAG_ED, 7u32, credId.AsSlice(), cose.AsSlice())
+	adWithExt.AppendSlice(extBytes.AsSlice())
+
+	match ParseAuthData(adWithExt.AsSlice()) {
+		.Ok(p) => {
+			t.Equal(p.signCount as I64, 7)
+			t.Assert(p.credentialId.AsSlice() == credId.AsSlice(), "credentialId mismatch")
+			t.Assert(p.publicKeyCose.AsSlice() == cose.AsSlice(), "publicKeyCose mismatch")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestVerifyClientDataValidCases(t: ^testing.Test) {
+	let origins: List[String] = ["https://a.example.com", "https://b.example.com"]
+	let chal = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde"
+	let cd1 = TestMakeClientData("webauthn.create", chal, "https://b.example.com")
+	match VerifyClientData(cd1, "webauthn.create", chal, origins) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Absent crossOrigin is allowed.
+	let cd2 = "{\"type\":\"webauthn.get\",\"challenge\":\"" + chal + "\",\"origin\":\"https://a.example.com\"}"
+	match VerifyClientData(cd2, "webauthn.get", chal, origins) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestRegistrationAndAssertionEdDsaRoundTrip(t: ^testing.Test) {
+	let kp = TestMakeEd25519KeyPair(0x33u8)
+	let cose = TestBuildCoseEd25519(kp.PublicKey())
+	let credId: List[U8] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8, 100u8, 110u8, 120u8, 130u8, 140u8, 150u8, 160u8]
+	let cfg = WebAuthnConfig{
+		rpId: "passkey.example.com"
+		rpName: "Passkey Demo"
+		expectedOrigins: ["https://passkey.example.com"]
+		requireUserVerification: true
+	}
+	let regChal = "reg-challenge-0123456789abcdef-0123456789ab"
+	let regClientData = TestMakeClientData("webauthn.create", regChal, "https://passkey.example.com")
+	let regAuthData = TestBuildAuthDataAttested("passkey.example.com", FLAG_UP | FLAG_UV | FLAG_AT, 1u32, credId.AsSlice(), cose.AsSlice())
+
+	// 1. "none" attestation format
+	let attNone = TestBuildAttestationObj("none", [], regAuthData)
+	let cred = match FinishRegistration(cfg, regChal, regClientData, attNone.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("none registration failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(cred.alg, COSE_ALG_EDDSA)
+	t.Equal(cred.signCount as I64, 1)
+	t.Assert(cred.credentialId.AsSlice() == credId.AsSlice(), "stored credentialId mismatch")
+
+	// 2. "packed" self-attestation format
+	let selfSig = TestEd25519SignData(kp, regAuthData.AsSlice(), regClientData)
+	let packedStmt: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)), .(msgpack.Value.Str("sig"), msgpack.Value.Bin(selfSig))]
+	let attPacked = TestBuildAttestationObj("packed", packedStmt, regAuthData)
+	match FinishRegistration(cfg, regChal, regClientData, attPacked.AsSlice()) {
+		.Ok(c) => t.Equal(c.alg, COSE_ALG_EDDSA)
+		.Err(e) => t.Fail("packed self-attestation failed: " + e.ToString())
+	}
+
+	// 3. Assertion with incremented signCount
+	let authChal = "auth-challenge-0123456789abcdef-0123456789a"
+	let authClientData = TestMakeClientData("webauthn.get", authChal, "https://passkey.example.com")
+	let assertAd = TestBuildAuthDataMinimal("passkey.example.com", FLAG_UP | FLAG_UV, 2u32)
+	let assertSig = TestEd25519SignData(kp, assertAd.AsSlice(), authClientData)
+	match FinishAssertion(cfg, authChal, cred, authClientData, assertAd.AsSlice(), assertSig.AsSlice()) {
+		.Ok(newCount) => t.Equal(newCount as I64, 2)
+		.Err(e) => t.Fail("assertion failed: " + e.ToString())
+	}
+
+	// 4. Zero-to-zero signCount allowed; zero-to-nonzero allowed
+	let zeroCred = StoredCredential{
+		credentialId: credId
+		publicKeyCose: cose
+		signCount: 0u32
+		alg: COSE_ALG_EDDSA
+	}
+	let adZero = TestBuildAuthDataMinimal("passkey.example.com", FLAG_UP | FLAG_UV, 0u32)
+	let sigZero = TestEd25519SignData(kp, adZero.AsSlice(), authClientData)
+	match FinishAssertion(cfg, authChal, zeroCred, authClientData, adZero.AsSlice(), sigZero.AsSlice()) {
+		.Ok(nc) => t.Equal(nc as I64, 0)
+		.Err(e) => t.Fail("0->0 signCount must succeed: " + e.ToString())
+	}
+	let adFive = TestBuildAuthDataMinimal("passkey.example.com", FLAG_UP | FLAG_UV, 5u32)
+	let sigFive = TestEd25519SignData(kp, adFive.AsSlice(), authClientData)
+	match FinishAssertion(cfg, authChal, zeroCred, authClientData, adFive.AsSlice(), sigFive.AsSlice()) {
+		.Ok(nc) => t.Equal(nc as I64, 5)
+		.Err(e) => t.Fail("0->5 signCount must succeed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestPackedX5cAttestationEdDsa(t: ^testing.Test) {
+	let credKp = TestMakeEd25519KeyPair(0x41u8)
+	let attKp = TestMakeEd25519KeyPair(0x42u8)
+	let attPub = attKp.PublicKey()
+	let spki = TestBuildEd25519SpkiDer(attPub.AsSlice())
+	let serial: List[U8] = [0x01u8, 0x02u8, 0x03u8]
+	let certDer = match asn1.BuildSelfSignedCertDer("WebAuthn Attestation", "WebAuthn Test CA", serial.AsSlice(), "260101000000Z", "270101000000Z", spki.AsSlice(), asn1.OID_ED25519, [], false, asn1.KEY_USAGE_DIGITAL_SIGNATURE, (tbs: Slice[U8]) => {
+		let msg = ListFromSlice(tbs)
+		attKp.Sign(msg)
+	}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("build x5c cert: " + e.ToString())
+			return
+		}
+	}
+
+	let cfg = WebAuthnConfig{
+		rpId: "x5c.example.com"
+		rpName: "X5C Demo"
+		expectedOrigins: ["https://x5c.example.com"]
+	}
+	let chal = "x5c-challenge-0123456789abcdef-0123456789ab"
+	let cd = TestMakeClientData("webauthn.create", chal, "https://x5c.example.com")
+	let cose = TestBuildCoseEd25519(credKp.PublicKey())
+	let credId: List[U8] = [7u8, 7u8, 7u8, 7u8]
+	let ad = TestBuildAuthDataAttested("x5c.example.com", FLAG_UP | FLAG_AT, 1u32, credId.AsSlice(), cose.AsSlice())
+	let sig = TestEd25519SignData(attKp, ad.AsSlice(), cd)
+	let x5cStmt: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)), .(msgpack.Value.Str("sig"), msgpack.Value.Bin(sig)), .(msgpack.Value.Str("x5c"), msgpack.Value.Array([msgpack.Value.Bin(certDer)]))]
+	let attObj = TestBuildAttestationObj("packed", x5cStmt, ad)
+	match FinishRegistration(cfg, chal, cd, attObj.AsSlice()) {
+		.Ok(c) => t.Equal(c.alg, COSE_ALG_EDDSA)
+		.Err(e) => t.Fail("packed x5c attestation failed: " + e.ToString())
+	}
+
+	// CA=true leaf certificate must be rejected.
+	let caCertDer = match asn1.BuildSelfSignedCertDer("Bad CA", "Bad CA", serial.AsSlice(), "260101000000Z", "270101000000Z", spki.AsSlice(), asn1.OID_ED25519, [], true, asn1.KEY_USAGE_KEY_CERT_SIGN, (tbs: Slice[U8]) => { attKp.Sign(ListFromSlice(tbs)) }) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("build ca cert: " + e.ToString())
+			return
+		}
+	}
+	let caStmt: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)), .(msgpack.Value.Str("sig"), msgpack.Value.Bin(sig)), .(msgpack.Value.Str("x5c"), msgpack.Value.Array([msgpack.Value.Bin(caCertDer)]))]
+	let caObj = TestBuildAttestationObj("packed", caStmt, ad)
+	match FinishRegistration(cfg, chal, cd, caObj.AsSlice()) {
+		.Ok(_) => t.Fail("CA=true leaf cert must be rejected")
+		.Err(e) => match e.kind {
+			.BadSignature => {}
+			_ => t.Fail("expected BadSignature, got " + e.ToString())
+		}
+	}
+}
+
+@Test
+fun TestEs256AndRs256OpenSslVectors(t: ^testing.Test) {
+	// OpenSSL 3.5 ECDSA P-256 + SHA-256 DER vector
+	let p256Pub = TestMustHex(t, "04ec42986ba1b239aad4f6287a803a74e4ae2a7db2500999e995a3d21a2c147797dd9b0d2138f5baca2d3394d38ab132d698f35314c88f751a61eeb30a33d0e282")
+	let p256Sig = TestMustHex(t, "30450221009dc8e7e1e518dace07e0b80db40127300723c11a6cb5c19822776194a4ff7d2002200dfbea5654e7fc2e4541dadb495703b0aa1aad7af57e44c6956087ce0e4d932a")
+	let msg = ListFromSlice(b"lin-tls-verify-vector")
+	let badMsg = ListFromSlice(b"lin-tls-verify-tamper")
+
+	let es256Cose = TestBuildCoseEs256(p256Pub)
+	let es256Key = match ParseCosePublicKey(es256Cose.AsSlice()) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("parse ES256 COSE key: " + e.ToString())
+			return
+		}
+	}
+	match VerifyParsedCoseSignature(es256Key, msg, p256Sig) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("ES256 valid OpenSSL vector failed: " + e.ToString())
+	}
+	match VerifyParsedCoseSignature(es256Key, badMsg, p256Sig) {
+		.Ok(_) => t.Fail("ES256 tampered message must fail")
+		.Err(e) => match e.kind {
+			.BadSignature => {}
+			_ => t.Fail("expected BadSignature, got " + e.ToString())
+		}
+	}
+
+	// OpenSSL 3.5 RSA-1024 PKCS#1 v1.5 SHA-256 vector
+	let rsaMod = TestMustHex(t, "c6802b9a70c57b2461bbe56936fa6e7fbbb6a6700ccfb516baeae779a8f1211748dc371adcec38ab6edc485c653b9b2f8174c06e0d9c681f0c706a6268f3bac8436fa7f8fb7215ca2b0955a44c2e55cbf53843d2448bd452852eec4a111fa0e0ed2dd12fd7c2c0ee113f693aded23738745372a4642041f0081645192d5f3203")
+	let rsaExp = TestMustHex(t, "010001")
+	let rsaSig = TestMustHex(t, "56a290ed16b6be56a0bc33e2dc649c1f57a4823640021b7645835eaa8aa96d48c405df3b556c841626aa66630d1005b8f030565dde4922cc465173e8dbd30473c44b1a64073990d66f80b9b08e993cfb572f9e081d437427cbf1087b2539ccfaec80ec86868e91e8dca16feb5e6bfb38427bfae69e0ac493516e9479387e155e")
+	let rs256Cose = TestBuildCoseRs256(rsaMod, rsaExp)
+	let rs256Key = match ParseCosePublicKey(rs256Cose.AsSlice()) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("parse RS256 COSE key: " + e.ToString())
+			return
+		}
+	}
+	match VerifyParsedCoseSignature(rs256Key, msg, rsaSig) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("RS256 valid OpenSSL vector failed: " + e.ToString())
+	}
+	match VerifyParsedCoseSignature(rs256Key, badMsg, rsaSig) {
+		.Ok(_) => t.Fail("RS256 tampered message must fail")
+		.Err(e) => match e.kind {
+			.BadSignature => {}
+			_ => t.Fail("expected BadSignature, got " + e.ToString())
+		}
+	}
+
+	// Verify both ES256 and RS256 pass FinishRegistration (none attestation)
+	let cfg = WebAuthnConfig{
+		rpId: "vectors.example.com"
+		rpName: "Vectors"
+		expectedOrigins: ["https://vectors.example.com"]
+	}
+	let chal = "vec-challenge-0123456789abcdef-0123456789ab"
+	let cd = TestMakeClientData("webauthn.create", chal, "https://vectors.example.com")
+	let cid: List[U8] = [1u8, 2u8, 3u8, 4u8]
+
+	let esAd = TestBuildAuthDataAttested("vectors.example.com", FLAG_UP | FLAG_AT, 0u32, cid.AsSlice(), es256Cose.AsSlice())
+	match FinishRegistration(cfg, chal, cd, TestBuildAttestationObj("none", [], esAd).AsSlice()) {
+		.Ok(c) => t.Equal(c.alg, COSE_ALG_ES256)
+		.Err(e) => t.Fail("ES256 registration failed: " + e.ToString())
+	}
+
+	let rsAd = TestBuildAuthDataAttested("vectors.example.com", FLAG_UP | FLAG_AT, 0u32, cid.AsSlice(), rs256Cose.AsSlice())
+	match FinishRegistration(cfg, chal, cd, TestBuildAttestationObj("none", [], rsAd).AsSlice()) {
+		.Ok(c) => t.Equal(c.alg, COSE_ALG_RS256)
+		.Err(e) => t.Fail("RS256 registration failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestHighIterationParseAndVerifyStress(t: ^testing.Test) {
+	let origins: List[String] = ["https://stress.example.com"]
+	let chal = "stress-challenge-0123456789abcdef-012345678"
+	let cd = TestMakeClientData("webauthn.get", chal, "https://stress.example.com")
+	var lastCount: U32 = 0u32
+	var i: I64 = 0
+	for i < 1000 {
+		let count = (i + 1) as U32
+		let ad = TestBuildAuthDataMinimal("stress.example.com", FLAG_UP | FLAG_UV, count)
+		match ParseAuthData(ad.AsSlice()) {
+			.Ok(p) => {
+				if p.signCount <= lastCount {
+					t.Fail("monotonic signCount invariant violated")
+				}
+				lastCount = p.signCount
+			}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		match VerifyClientData(cd, "webauthn.get", chal, origins) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		i += 1
+	}
+	t.Equal(lastCount as I64, 1000)
+}

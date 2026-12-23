@@ -1,0 +1,93 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchParseAuthData(b: ^testing.Bench) {
+	let kp = TestMakeEd25519KeyPair(0x71u8)
+	let cose = TestBuildCoseEd25519(kp.PublicKey())
+	let cid: List[U8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+	let ad0 = TestBuildAuthDataMinimal("bench.example.com", FLAG_UP | FLAG_UV, 1u32)
+	let ad1 = TestBuildAuthDataAttested("bench.example.com", FLAG_UP | FLAG_UV | FLAG_AT, 2u32, cid.AsSlice(), cose.AsSlice())
+	let samples: List[List[U8]] = [ad0, ad1]
+	let idx: List[I64] = [0]
+	b.SetBytes((ad0.Len() + ad1.Len()) / 2)
+	b.Iter(() => {
+		let pos = idx[0] & 1
+		idx.Set(0, idx[0] + 1)
+		match ParseAuthData(samples[pos].AsSlice()) {
+			.Ok(p) => b.Keep(p.signCount as I64 + p.publicKeyCose.Len())
+			.Err(_) => panic "BenchParseAuthData failed"
+		}
+	})
+}
+
+@Bench
+fun BenchVerifyClientData(b: ^testing.Bench) {
+	let origins: List[String] = ["https://a.example.com", "https://bench.example.com"]
+	let c0 = "bench-chal-0-0123456789abcdef-0123456789abc"
+	let c1 = "bench-chal-1-0123456789abcdef-0123456789abc"
+	let cd0 = TestMakeClientData("webauthn.get", c0, "https://bench.example.com")
+	let cd1 = TestMakeClientData("webauthn.create", c1, "https://a.example.com")
+	let chals: List[String] = [c0, c1]
+	let types: List[String] = ["webauthn.get", "webauthn.create"]
+	let cds: List[String] = [cd0, cd1]
+	let idx: List[I64] = [0]
+	b.SetBytes((cd0.Len() + cd1.Len()) / 2)
+	b.Iter(() => {
+		let pos = idx[0] & 1
+		idx.Set(0, idx[0] + 1)
+		match VerifyClientData(cds[pos], types[pos], chals[pos], origins) {
+			.Ok(_) => b.Keep(pos + 1)
+			.Err(_) => panic "BenchVerifyClientData failed"
+		}
+	})
+}
+
+@Bench
+fun BenchVerifyAssertionEdDsa(b: ^testing.Bench) {
+	let kp = TestMakeEd25519KeyPair(0x72u8)
+	let cose = TestBuildCoseEd25519(kp.PublicKey())
+	let cid: List[U8] = [10u8, 20u8, 30u8, 40u8]
+	let cred = StoredCredential{
+		credentialId: cid
+		publicKeyCose: cose
+		signCount: 1u32
+		alg: COSE_ALG_EDDSA
+	}
+	let cfg = WebAuthnConfig{
+		rpId: "bench.example.com"
+		rpName: "Bench"
+		expectedOrigins: ["https://bench.example.com"]
+		requireUserVerification: true
+	}
+	let chal = "bench-eddsa-0123456789abcdef-0123456789abcd"
+	let cd = TestMakeClientData("webauthn.get", chal, "https://bench.example.com")
+	let ad0 = TestBuildAuthDataMinimal("bench.example.com", FLAG_UP | FLAG_UV, 2u32)
+	let ad1 = TestBuildAuthDataMinimal("bench.example.com", FLAG_UP | FLAG_UV, 3u32)
+	let sig0 = TestEd25519SignData(kp, ad0.AsSlice(), cd)
+	let sig1 = TestEd25519SignData(kp, ad1.AsSlice(), cd)
+	let ads: List[List[U8]] = [ad0, ad1]
+	let sigs: List[List[U8]] = [sig0, sig1]
+	let idx: List[I64] = [0]
+	b.SetBytes(ad0.Len() + sig0.Len())
+	b.Iter(() => {
+		let pos = idx[0] & 1
+		idx.Set(0, idx[0] + 1)
+		match FinishAssertion(cfg, chal, cred, cd, ads[pos].AsSlice(), sigs[pos].AsSlice()) {
+			.Ok(nc) => b.Keep(nc as I64)
+			.Err(_) => panic "BenchVerifyAssertionEdDsa failed"
+		}
+	})
+}
+
+@Bench
+fun BenchGenerateChallenge(b: ^testing.Bench) {
+	b.SetBytes(32)
+	b.Iter(() => {
+		match GenerateChallenge() {
+			.Ok(c) => b.Keep(c.Len())
+			.Err(_) => panic "BenchGenerateChallenge failed"
+		}
+	})
+}

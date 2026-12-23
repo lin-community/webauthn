@@ -1,0 +1,343 @@
+@file:When(BuildTarget.IS_TEST)
+
+import msgpack
+import std.testing
+
+fun ErrKindCode(k: WebAuthnErrorKind) -> I64 {
+	match k {
+		.InvalidChallenge => 1
+		.OriginMismatch => 2
+		.RpIdMismatch => 3
+		.UserNotPresent => 4
+		.UserNotVerified => 5
+		.ClonedAuthenticator => 6
+		.BadSignature => 7
+		.InvalidCbor => 8
+		.UnsupportedAlg => 9
+		.LimitExceeded => 10
+	}
+}
+
+fun AssertErrKind(t: ^testing.Test, actual: WebAuthnError, expected: WebAuthnErrorKind, ctx: String) {
+	if ErrKindCode(actual.kind) != ErrKindCode(expected) {
+		t.Fail(ctx + ": unexpected error kind: " + actual.ToString())
+	}
+}
+
+@Test
+fun TestAdversarialClientDataChecks(t: ^testing.Test) {
+	let origins: List[String] = ["https://app.example.com"]
+	let chal = "valid-challenge-0123456789abcdef-0123456789"
+
+	// Wrong origin
+	let badOrig = TestMakeClientData("webauthn.get", chal, "https://evil.example.com")
+	match VerifyClientData(badOrig, "webauthn.get", chal, origins) {
+		.Ok(_) => t.Fail("wrong origin must fail")
+		.Err(e) => AssertErrKind(t, e, .OriginMismatch, "wrong origin")
+	}
+
+	// Trailing slash in origin
+	let slashOrig = TestMakeClientData("webauthn.get", chal, "https://app.example.com/")
+	match VerifyClientData(slashOrig, "webauthn.get", chal, origins) {
+		.Ok(_) => t.Fail("trailing slash origin must fail")
+		.Err(e) => AssertErrKind(t, e, .OriginMismatch, "trailing slash origin")
+	}
+
+	// crossOrigin: true
+	let cross = "{\"type\":\"webauthn.get\",\"challenge\":\"" + chal + "\",\"origin\":\"https://app.example.com\",\"crossOrigin\":true}"
+	match VerifyClientData(cross, "webauthn.get", chal, origins) {
+		.Ok(_) => t.Fail("crossOrigin=true must fail")
+		.Err(e) => AssertErrKind(t, e, .OriginMismatch, "crossOrigin")
+	}
+
+	// Tampered challenge
+	let badChal = TestMakeClientData("webauthn.get", "valid-challenge-0123456789abcdef-012345678X", "https://app.example.com")
+	match VerifyClientData(badChal, "webauthn.get", chal, origins) {
+		.Ok(_) => t.Fail("tampered challenge must fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidChallenge, "tampered challenge")
+	}
+
+	// Wrong type (registration response replayed as assertion)
+	let wrongType = TestMakeClientData("webauthn.create", chal, "https://app.example.com")
+	match VerifyClientData(wrongType, "webauthn.get", chal, origins) {
+		.Ok(_) => t.Fail("wrong type must fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidChallenge, "wrong type")
+	}
+
+	// Duplicate JSON key attack
+	let dupKey = "{\"type\":\"webauthn.get\",\"challenge\":\"" + chal + "\",\"challenge\":\"other\",\"origin\":\"https://app.example.com\"}"
+	match VerifyClientData(dupKey, "webauthn.get", chal, origins) {
+		.Ok(_) => t.Fail("duplicate JSON key must fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidChallenge, "duplicate key")
+	}
+
+	// Oversized clientDataJSON
+	let big = List[U8].WithCapacity(MAX_CLIENT_DATA_BYTES + 1)
+	var i: I64 = 0
+	for i < MAX_CLIENT_DATA_BYTES + 1 {
+		big.Push(0x61u8)
+		i += 1
+	}
+	match VerifyClientData(String.FromBytes(big.AsSlice()), "webauthn.get", chal, origins) {
+		.Ok(_) => t.Fail("oversized clientDataJSON must fail")
+		.Err(e) => AssertErrKind(t, e, .LimitExceeded, "oversized clientData")
+	}
+}
+
+@Test
+fun TestAdversarialFlagsRpIdAndSignCount(t: ^testing.Test) {
+	let kp = TestMakeEd25519KeyPair(0x55u8)
+	let cose = TestBuildCoseEd25519(kp.PublicKey())
+	let credId: List[U8] = [1u8, 2u8, 3u8, 4u8]
+	let cred = StoredCredential{
+		credentialId: credId
+		publicKeyCose: cose
+		signCount: 10u32
+		alg: COSE_ALG_EDDSA
+	}
+	let cfg = WebAuthnConfig{
+		rpId: "secure.example.com"
+		rpName: "Secure"
+		expectedOrigins: ["https://secure.example.com"]
+		requireUserVerification: true
+	}
+	let chal = "adv-challenge-0123456789abcdef-0123456789ab"
+	let cd = TestMakeClientData("webauthn.get", chal, "https://secure.example.com")
+
+	// 1. RP ID mismatch
+	let wrongRpAd = TestBuildAuthDataMinimal("other.example.com", FLAG_UP | FLAG_UV, 11u32)
+	let wrongRpSig = TestEd25519SignData(kp, wrongRpAd.AsSlice(), cd)
+	match FinishAssertion(cfg, chal, cred, cd, wrongRpAd.AsSlice(), wrongRpSig.AsSlice()) {
+		.Ok(_) => t.Fail("wrong rpIdHash must fail")
+		.Err(e) => AssertErrKind(t, e, .RpIdMismatch, "rpId mismatch")
+	}
+
+	// 2. UP = 0
+	let noUpAd = TestBuildAuthDataMinimal("secure.example.com", FLAG_UV, 11u32)
+	let noUpSig = TestEd25519SignData(kp, noUpAd.AsSlice(), cd)
+	match FinishAssertion(cfg, chal, cred, cd, noUpAd.AsSlice(), noUpSig.AsSlice()) {
+		.Ok(_) => t.Fail("UP=0 must fail")
+		.Err(e) => AssertErrKind(t, e, .UserNotPresent, "UP=0")
+	}
+
+	// 3. UV = 0 when required
+	let noUvAd = TestBuildAuthDataMinimal("secure.example.com", FLAG_UP, 11u32)
+	let noUvSig = TestEd25519SignData(kp, noUvAd.AsSlice(), cd)
+	match FinishAssertion(cfg, chal, cred, cd, noUvAd.AsSlice(), noUvSig.AsSlice()) {
+		.Ok(_) => t.Fail("UV=0 must fail when requireUserVerification=true")
+		.Err(e) => AssertErrKind(t, e, .UserNotVerified, "UV=0")
+	}
+
+	// 4. Tampered signature (1-bit flip)
+	let goodAd = TestBuildAuthDataMinimal("secure.example.com", FLAG_UP | FLAG_UV, 11u32)
+	let badSig = TestEd25519SignData(kp, goodAd.AsSlice(), cd)
+	badSig.Set(0, badSig[0] ^ 0x01u8)
+	match FinishAssertion(cfg, chal, cred, cd, goodAd.AsSlice(), badSig.AsSlice()) {
+		.Ok(_) => t.Fail("tampered signature must fail")
+		.Err(e) => AssertErrKind(t, e, .BadSignature, "tampered sig")
+	}
+
+	// 5. signCount equal (10 -> 10) -> ClonedAuthenticator
+	let eqAd = TestBuildAuthDataMinimal("secure.example.com", FLAG_UP | FLAG_UV, 10u32)
+	let eqSig = TestEd25519SignData(kp, eqAd.AsSlice(), cd)
+	match FinishAssertion(cfg, chal, cred, cd, eqAd.AsSlice(), eqSig.AsSlice()) {
+		.Ok(_) => t.Fail("equal signCount must fail")
+		.Err(e) => AssertErrKind(t, e, .ClonedAuthenticator, "equal signCount")
+	}
+
+	// 6. signCount rollback (10 -> 5) -> ClonedAuthenticator
+	let lowAd = TestBuildAuthDataMinimal("secure.example.com", FLAG_UP | FLAG_UV, 5u32)
+	let lowSig = TestEd25519SignData(kp, lowAd.AsSlice(), cd)
+	match FinishAssertion(cfg, chal, cred, cd, lowAd.AsSlice(), lowSig.AsSlice()) {
+		.Ok(_) => t.Fail("rollback signCount must fail")
+		.Err(e) => AssertErrKind(t, e, .ClonedAuthenticator, "rollback signCount")
+	}
+
+	// 7. signCount reset to 0 (10 -> 0) -> ClonedAuthenticator
+	let resetAd = TestBuildAuthDataMinimal("secure.example.com", FLAG_UP | FLAG_UV, 0u32)
+	let resetSig = TestEd25519SignData(kp, resetAd.AsSlice(), cd)
+	match FinishAssertion(cfg, chal, cred, cd, resetAd.AsSlice(), resetSig.AsSlice()) {
+		.Ok(_) => t.Fail("reset-to-zero signCount must fail")
+		.Err(e) => AssertErrKind(t, e, .ClonedAuthenticator, "reset signCount")
+	}
+}
+
+@Test
+fun TestAdversarialCborAuthDataAndLimits(t: ^testing.Test) {
+	// 1. Truncated authData (36 bytes)
+	let shortAd = List[U8].WithCapacity(36)
+	var i: I64 = 0
+	for i < 36 {
+		shortAd.Push(0u8)
+		i += 1
+	}
+	match ParseAuthData(shortAd.AsSlice()) {
+		.Ok(_) => t.Fail("36-byte authData must fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidCbor, "36-byte authData")
+	}
+
+	// 2. Trailing bytes in authData
+	let trailing = TestBuildAuthDataMinimal("example.com", FLAG_UP, 1u32)
+	trailing.Push(0xFFu8)
+	match ParseAuthData(trailing.AsSlice()) {
+		.Ok(_) => t.Fail("trailing byte in authData must fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidCbor, "trailing authData")
+	}
+
+	// 3. credentialId length > 1023 -> LimitExceeded
+	let hugeCid = TestBuildAuthDataMinimal("example.com", FLAG_UP | FLAG_AT, 1u32)
+	var a: I64 = 0
+	for a < 16 {
+		hugeCid.Push(0u8)
+		a += 1
+	}
+	hugeCid.Push(0x04u8) // 1024 BE
+	hugeCid.Push(0x00u8)
+	match ParseAuthData(hugeCid.AsSlice()) {
+		.Ok(_) => t.Fail("1024-byte credentialId must fail")
+		.Err(e) => AssertErrKind(t, e, .LimitExceeded, "1024-byte credId")
+	}
+
+	// 4. Deeply nested CBOR bomb (> 256 depth)
+	let bomb = List[U8].WithCapacity(300)
+	var d: I64 = 0
+	for d < 280 {
+		bomb.Push(0x81u8) // array(1)
+		d += 1
+	}
+	bomb.Push(0x00u8)
+	let cfg = WebAuthnConfig{
+		rpId: "example.com"
+		rpName: "Ex"
+		expectedOrigins: ["https://example.com"]
+	}
+	let chal = "bomb-challenge-0123456789abcdef-0123456789a"
+	let cd = TestMakeClientData("webauthn.create", chal, "https://example.com")
+	match FinishRegistration(cfg, chal, cd, bomb.AsSlice()) {
+		.Ok(_) => t.Fail("CBOR nesting bomb must fail")
+		.Err(e) => AssertErrKind(t, e, .LimitExceeded, "CBOR depth bomb")
+	}
+
+	// 5. Exact maxAttestationBytes boundary (limit passes, limit + 1 fails)
+	let kp = TestMakeEd25519KeyPair(0x66u8)
+	let cose = TestBuildCoseEd25519(kp.PublicKey())
+	let cid: List[U8] = [1u8, 2u8, 3u8, 4u8]
+	let ad = TestBuildAuthDataAttested("example.com", FLAG_UP | FLAG_AT, 1u32, cid.AsSlice(), cose.AsSlice())
+	let attObj = TestBuildAttestationObj("none", [], ad)
+
+	let exactCfg = WebAuthnConfig{
+		rpId: "example.com"
+		rpName: "Ex"
+		expectedOrigins: ["https://example.com"]
+		maxAttestationBytes: attObj.Len()
+	}
+	match FinishRegistration(exactCfg, chal, cd, attObj.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact maxAttestationBytes must pass: " + e.ToString())
+	}
+
+	let tightCfg = WebAuthnConfig{
+		rpId: "example.com"
+		rpName: "Ex"
+		expectedOrigins: ["https://example.com"]
+		maxAttestationBytes: attObj.Len() - 1
+	}
+	match FinishRegistration(tightCfg, chal, cd, attObj.AsSlice()) {
+		.Ok(_) => t.Fail("over maxAttestationBytes must fail")
+		.Err(e) => AssertErrKind(t, e, .LimitExceeded, "over maxAttestationBytes")
+	}
+
+	// 6. Non-empty attStmt with fmt="none"
+	let badNoneStmt: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("foo"), msgpack.Value.Int(1))]
+	let badNone = TestBuildAttestationObj("none", badNoneStmt, ad)
+	match FinishRegistration(cfg, chal, cd, badNone.AsSlice()) {
+		.Ok(_) => t.Fail("non-empty none attStmt must fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidCbor, "non-empty none attStmt")
+	}
+
+	// 7. Unsupported fmt="tpm"
+	let tpmObj = TestBuildAttestationObj("tpm", [], ad)
+	match FinishRegistration(cfg, chal, cd, tpmObj.AsSlice()) {
+		.Ok(_) => t.Fail("tpm fmt must be unsupported")
+		.Err(e) => AssertErrKind(t, e, .UnsupportedAlg, "tpm fmt")
+	}
+
+	// 8. Duplicate key in COSE key map
+	let dupCosePairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Int(1), msgpack.Value.Int(1)), .(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_EDDSA)), .(msgpack.Value.Int(-1), msgpack.Value.Int(6)), .(msgpack.Value.Int(-2), msgpack.Value.Bin(kp.PublicKey())), .(msgpack.Value.Int(-2), msgpack.Value.Bin(kp.PublicKey()))]
+	let dupCose = match msgpack.EncodeCbor(msgpack.Value.Map(dupCosePairs)) {
+		.Ok(bs) => bs
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match ParseCosePublicKey(dupCose.AsSlice()) {
+		.Ok(_) => t.Fail("duplicate COSE key label must fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidCbor, "duplicate COSE label")
+	}
+
+	// 9. Unsupported COSE algorithm (-35 ES384)
+	let es384Pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Int(1), msgpack.Value.Int(2)), .(msgpack.Value.Int(3), msgpack.Value.Int(-35))]
+	let es384Cose = match msgpack.EncodeCbor(msgpack.Value.Map(es384Pairs)) {
+		.Ok(bs) => bs
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match ParseCosePublicKey(es384Cose.AsSlice()) {
+		.Ok(_) => t.Fail("unsupported COSE alg -35 must fail")
+		.Err(e) => AssertErrKind(t, e, .UnsupportedAlg, "unsupported alg -35")
+	}
+
+	// 10. Packed self-attestation alg mismatch, ECDAA rejection, and empty x5c
+	let selfSig = TestEd25519SignData(kp, ad.AsSlice(), cd)
+	let algMismatchStmt: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_ES256)), .(msgpack.Value.Str("sig"), msgpack.Value.Bin(selfSig))]
+	match FinishRegistration(cfg, chal, cd, TestBuildAttestationObj("packed", algMismatchStmt, ad).AsSlice()) {
+		.Ok(_) => t.Fail("packed self-attestation alg mismatch must fail")
+		.Err(e) => AssertErrKind(t, e, .BadSignature, "packed alg mismatch")
+	}
+	let ecdaaStmt: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)), .(msgpack.Value.Str("sig"), msgpack.Value.Bin(selfSig)), .(msgpack.Value.Str("ecdaaKeyId"), msgpack.Value.Bin([1u8, 2u8]))]
+	match FinishRegistration(cfg, chal, cd, TestBuildAttestationObj("packed", ecdaaStmt, ad).AsSlice()) {
+		.Ok(_) => t.Fail("packed ECDAA must be rejected")
+		.Err(e) => AssertErrKind(t, e, .UnsupportedAlg, "packed ECDAA")
+	}
+	let emptyX5cStmt: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)), .(msgpack.Value.Str("sig"), msgpack.Value.Bin(selfSig)), .(msgpack.Value.Str("x5c"), msgpack.Value.Array([]))]
+	match FinishRegistration(cfg, chal, cd, TestBuildAttestationObj("packed", emptyX5cStmt, ad).AsSlice()) {
+		.Ok(_) => t.Fail("empty x5c must be rejected")
+		.Err(e) => AssertErrKind(t, e, .InvalidCbor, "empty x5c")
+	}
+
+	// 11. credentialId length == 0 in attested authData
+	let zeroCid = TestBuildAuthDataMinimal("example.com", FLAG_UP | FLAG_AT, 1u32)
+	var z: I64 = 0
+	for z < 18 {
+		zeroCid.Push(0u8)
+		z += 1
+	}
+	match ParseAuthData(zeroCid.AsSlice()) {
+		.Ok(_) => t.Fail("zero credentialId length must fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidCbor, "zero credId len")
+	}
+
+	// 12. RSA modulus with leading zero byte rejected
+	let badMod = List[U8].WithCapacity(65)
+	badMod.Push(0u8)
+	var r: I64 = 0
+	for r < 64 {
+		badMod.Push(0xAAu8)
+		r += 1
+	}
+	let badRsaPairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Int(1), msgpack.Value.Int(3)), .(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_RS256)), .(msgpack.Value.Int(-1), msgpack.Value.Bin(badMod)), .(msgpack.Value.Int(-2), msgpack.Value.Bin([0x01u8, 0x00u8, 0x01u8]))]
+	let badRsaCose = match msgpack.EncodeCbor(msgpack.Value.Map(badRsaPairs)) {
+		.Ok(bs) => bs
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match ParseCosePublicKey(badRsaCose.AsSlice()) {
+		.Ok(_) => t.Fail("RSA modulus with leading zero must fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidCbor, "RSA leading zero")
+	}
+}

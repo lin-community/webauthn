@@ -1,0 +1,311 @@
+//! RFC 9052 / RFC 8152 COSE public key decoding and signature verification dispatch.
+//!
+//! Reuses `msgpack.DecodeCbor` (RFC 8949), `tls.EcdsaP256VerifySha256` (ASN.1 DER),
+//! `crypto.Ed25519VerifyStrict`, `tls.RsaPkcs1v15Verify`, and `asn1.ParseX509Summary`.
+
+import asn1
+import crypto
+import msgpack
+import tls
+
+const COSE_KTY_OKP: I64 = 1
+const COSE_KTY_EC2: I64 = 2
+const COSE_KTY_RSA: I64 = 3
+
+const COSE_CRV_P256: I64 = 1
+const COSE_CRV_ED25519: I64 = 6
+
+const COSE_LABEL_KTY: I64 = 1
+const COSE_LABEL_ALG: I64 = 3
+const COSE_LABEL_CRV_OR_N: I64 = -1
+const COSE_LABEL_X_OR_E: I64 = -2
+const COSE_LABEL_Y: I64 = -3
+
+struct ParsedCoseKey {
+	alg: I64
+	ec2Pub65: List[U8]
+	okpPub32: List[U8]
+	rsaModulus: List[U8]
+	rsaExponent: List[U8]
+}
+
+fun MapCborDecodeError(msg: String) -> WebAuthnError {
+	if msg.Contains("depth") { return WebAuthnError.New(.LimitExceeded, msg) }
+	WebAuthnError.New(.InvalidCbor, msg)
+}
+
+/// Strictly parses a COSE_Key CBOR byte sequence supporting ES256 (-7), EdDSA (-8), and RS256 (-257).
+fun ParseCosePublicKey(coseBytes: Slice[U8]) -> ParsedCoseKey ! WebAuthnError {
+	if coseBytes.Len() == 0 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "empty COSE public key"))
+	}
+	if coseBytes.Len() > MAX_AUTH_DATA_BYTES {
+		return .Err(WebAuthnError.New(.LimitExceeded, "COSE public key exceeds maximum size"))
+	}
+	let raw = ListFromSlice(coseBytes)
+	let decoded = match msgpack.DecodeCbor(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(MapCborDecodeError(e))
+	}
+	let entries = match decoded {
+		.Map(pairs) => pairs
+		_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE key must be a CBOR map"))
+	}
+
+	var hasKty = false
+	var kty: I64 = 0
+	var hasAlg = false
+	var alg: I64 = 0
+	var hasParam1 = false
+	var crv: I64 = 0
+	var rsaN: List[U8] = []
+	var hasParam2 = false
+	var xBytes: List[U8] = []
+	var rsaE: List[U8] = []
+	var hasParam3 = false
+	var yBytes: List[U8] = []
+
+	var seenLabels: List[I64] = List[I64].WithCapacity(entries.Len())
+	var i: I64 = 0
+	for i < entries.Len() {
+		let pair = entries[i]
+		let label = match pair.0 {
+			.Int(n) => n
+			_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE key map contains non-integer label"))
+		}
+		var j: I64 = 0
+		for j < seenLabels.Len() {
+			if seenLabels[j] == label {
+				return .Err(WebAuthnError.New(.InvalidCbor, "duplicate label in COSE key map: " + label.ToString()))
+			}
+			j += 1
+		}
+		seenLabels.Push(label)
+
+		if label == COSE_LABEL_KTY {
+			match pair.1 {
+				.Int(v) => {
+					kty = v
+					hasKty = true
+				}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE kty must be integer"))
+			}
+		} else if label == COSE_LABEL_ALG {
+			match pair.1 {
+				.Int(v) => {
+					alg = v
+					hasAlg = true
+				}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE alg must be integer"))
+			}
+		} else if label == COSE_LABEL_CRV_OR_N {
+			match pair.1 {
+				.Int(v) => {
+					crv = v
+					hasParam1 = true
+				}
+				.Bin(bs) => {
+					rsaN = bs
+					hasParam1 = true
+				}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -1 has invalid type"))
+			}
+		} else if label == COSE_LABEL_X_OR_E {
+			match pair.1 {
+				.Bin(bs) => {
+					xBytes = bs
+					rsaE = bs
+					hasParam2 = true
+				}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -2 must be byte string"))
+			}
+		} else if label == COSE_LABEL_Y {
+			match pair.1 {
+				.Bin(bs) => {
+					yBytes = bs
+					hasParam3 = true
+				}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -3 must be byte string"))
+			}
+		}
+		i += 1
+	}
+
+	if !hasKty {
+		return .Err(WebAuthnError.New(.InvalidCbor, "COSE key missing kty (1)"))
+	}
+	if !hasAlg {
+		return .Err(WebAuthnError.New(.InvalidCbor, "COSE key missing alg (3)"))
+	}
+
+	if alg == COSE_ALG_ES256 {
+		if kty != COSE_KTY_EC2 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "ES256 key must have kty=2 (EC2)"))
+		}
+		if !hasParam1 || crv != COSE_CRV_P256 {
+			return .Err(WebAuthnError.New(.UnsupportedAlg, "ES256 key must use curve P-256 (crv=1)"))
+		}
+		if !hasParam2 || xBytes.Len() != 32 || !hasParam3 || yBytes.Len() != 32 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "ES256 key requires 32-byte x and y coordinates"))
+		}
+		let pub65 = List[U8].WithCapacity(65)
+		pub65.Push(0x04u8)
+		pub65.AppendSlice(xBytes.AsSlice())
+		pub65.AppendSlice(yBytes.AsSlice())
+		return .Ok(ParsedCoseKey{
+			alg: COSE_ALG_ES256
+			ec2Pub65: pub65
+			okpPub32: []
+			rsaModulus: []
+			rsaExponent: []
+		})
+	}
+
+	if alg == COSE_ALG_EDDSA {
+		if kty != COSE_KTY_OKP {
+			return .Err(WebAuthnError.New(.InvalidCbor, "EdDSA key must have kty=1 (OKP)"))
+		}
+		if !hasParam1 || crv != COSE_CRV_ED25519 {
+			return .Err(WebAuthnError.New(.UnsupportedAlg, "EdDSA key must use curve Ed25519 (crv=6)"))
+		}
+		if !hasParam2 || xBytes.Len() != 32 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "EdDSA key requires 32-byte x coordinate"))
+		}
+		if hasParam3 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "EdDSA OKP key must not include y coordinate"))
+		}
+		return .Ok(ParsedCoseKey{
+			alg: COSE_ALG_EDDSA
+			ec2Pub65: []
+			okpPub32: xBytes
+			rsaModulus: []
+			rsaExponent: []
+		})
+	}
+
+	if alg == COSE_ALG_RS256 {
+		if kty != COSE_KTY_RSA {
+			return .Err(WebAuthnError.New(.InvalidCbor, "RS256 key must have kty=3 (RSA)"))
+		}
+		if !hasParam1 || rsaN.Len() < 64 || !hasParam2 || rsaE.Len() == 0 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "RS256 key requires valid modulus n (>=64 bytes) and exponent e"))
+		}
+		if hasParam3 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "RS256 key must not include y parameter"))
+		}
+		if rsaN[0] == 0u8 || rsaE[0] == 0u8 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "RS256 modulus/exponent must not contain leading zero bytes"))
+		}
+		return .Ok(ParsedCoseKey{
+			alg: COSE_ALG_RS256
+			ec2Pub65: []
+			okpPub32: []
+			rsaModulus: rsaN
+			rsaExponent: rsaE
+		})
+	}
+
+	.Err(WebAuthnError.New(.UnsupportedAlg, "unsupported COSE algorithm: " + alg.ToString()))
+}
+
+/// Verifies a signature using a parsed COSE public key over raw `message`.
+/// WebAuthn ES256 signatures are already ASN.1 DER encoded and pass directly to `tls.EcdsaP256VerifySha256`.
+fun VerifyParsedCoseSignature(key: ParsedCoseKey, message: List[U8], signature: List[U8]) -> Unit ! WebAuthnError {
+	if signature.Len() == 0 {
+		return .Err(WebAuthnError.New(.BadSignature, "empty signature"))
+	}
+	if key.alg == COSE_ALG_ES256 {
+		if !tls.EcdsaP256VerifySha256(key.ec2Pub65, message, signature) {
+			return .Err(WebAuthnError.New(.BadSignature, "ES256 signature verification failed"))
+		}
+		return .Ok(.())
+	}
+	if key.alg == COSE_ALG_EDDSA {
+		match crypto.Ed25519VerifyStrict(key.okpPub32, message, signature) {
+			.Ok(_) => return .Ok(.())
+			.Err(e) => return .Err(WebAuthnError.New(.BadSignature, "EdDSA signature verification failed: " + e))
+		}
+	}
+	if key.alg == COSE_ALG_RS256 {
+		let rsaKey = tls.RsaPublicKey{ modulus: key.rsaModulus; exponent: key.rsaExponent }
+		if !tls.RsaPkcs1v15Verify(rsaKey, .Sha256, message, signature) {
+			return .Err(WebAuthnError.New(.BadSignature, "RS256 signature verification failed"))
+		}
+		return .Ok(.())
+	}
+	.Err(WebAuthnError.New(.UnsupportedAlg, "unsupported COSE algorithm: " + key.alg.ToString()))
+}
+
+fun StripDerUnsignedInt(raw: List[U8]) -> List[U8] ! WebAuthnError {
+	if raw.Len() == 0 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "empty DER INTEGER"))
+	}
+	if raw[0] & 0x80u8 != 0u8 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "negative DER INTEGER for RSA key parameter"))
+	}
+	if raw.Len() > 1 && raw[0] == 0u8 {
+		return .Ok(ListFromSlice(raw.AsSlice()[1..raw.Len()]))
+	}
+	.Ok(raw)
+}
+
+/// Verifies a `packed` x5c attestation signature against a DER-encoded X.509 leaf certificate.
+fun VerifyX5cAttestationSignature(leafCertDer: Slice[U8], alg: I64, message: List[U8], signature: List[U8]) -> Unit ! WebAuthnError {
+	let cert = match asn1.ParseX509Summary(leafCertDer) {
+		.Ok(c) => c
+		.Err(e) => return .Err(WebAuthnError.New(.InvalidCbor, "invalid x5c leaf certificate: " + e.ToString()))
+	}
+	if cert.isCa {
+		return .Err(WebAuthnError.New(.BadSignature, "x5c attestation leaf certificate must not have BasicConstraints CA=true"))
+	}
+	if alg == COSE_ALG_ES256 {
+		if cert.publicKeyAlgOid != asn1.OID_EC_PUBLIC_KEY || cert.publicKeyCurveOid != asn1.OID_SECP256R1 {
+			return .Err(WebAuthnError.New(.UnsupportedAlg, "x5c certificate key is not EC P-256 for ES256"))
+		}
+		if !tls.EcdsaP256VerifySha256(cert.publicKeyBytes, message, signature) {
+			return .Err(WebAuthnError.New(.BadSignature, "x5c ES256 attestation signature verification failed"))
+		}
+		return .Ok(.())
+	}
+	if alg == COSE_ALG_EDDSA {
+		if cert.publicKeyAlgOid != asn1.OID_ED25519 {
+			return .Err(WebAuthnError.New(.UnsupportedAlg, "x5c certificate key is not Ed25519 for EdDSA"))
+		}
+		match crypto.Ed25519VerifyStrict(cert.publicKeyBytes, message, signature) {
+			.Ok(_) => return .Ok(.())
+			.Err(e) => return .Err(WebAuthnError.New(.BadSignature, "x5c EdDSA attestation signature verification failed: " + e))
+		}
+	}
+	if alg == COSE_ALG_RS256 {
+		if cert.publicKeyAlgOid != asn1.OID_RSA_ENCRYPTION {
+			return .Err(WebAuthnError.New(.UnsupportedAlg, "x5c certificate key is not RSA for RS256"))
+		}
+		let rsaDoc = match asn1.ParseDer(cert.publicKeyBytes.AsSlice()) {
+			.Ok(d) => d
+			.Err(e) => return .Err(WebAuthnError.New(.InvalidCbor, "invalid RSA SubjectPublicKey: " + e.ToString()))
+		}
+		if !rsaDoc.IsSequence(rsaDoc.root) {
+			return .Err(WebAuthnError.New(.InvalidCbor, "RSA public key must be DER SEQUENCE"))
+		}
+		let parts = rsaDoc.Children(rsaDoc.root)
+		if parts.Len() != 2 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "RSA public key must contain modulus and exponent"))
+		}
+		let modRaw = match rsaDoc.DecodeIntegerBytes(parts[0]) {
+			.Ok(v) => v
+			.Err(e) => return .Err(WebAuthnError.New(.InvalidCbor, "invalid RSA modulus: " + e.ToString()))
+		}
+		let expRaw = match rsaDoc.DecodeIntegerBytes(parts[1]) {
+			.Ok(v) => v
+			.Err(e) => return .Err(WebAuthnError.New(.InvalidCbor, "invalid RSA exponent: " + e.ToString()))
+		}
+		let n = try StripDerUnsignedInt(modRaw)
+		let e = try StripDerUnsignedInt(expRaw)
+		let rsaKey = tls.RsaPublicKey{ modulus: n; exponent: e }
+		if !tls.RsaPkcs1v15Verify(rsaKey, .Sha256, message, signature) {
+			return .Err(WebAuthnError.New(.BadSignature, "x5c RS256 attestation signature verification failed"))
+		}
+		return .Ok(.())
+	}
+	.Err(WebAuthnError.New(.UnsupportedAlg, "unsupported packed attestation algorithm: " + alg.ToString()))
+}

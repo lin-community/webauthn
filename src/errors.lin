@@ -1,0 +1,59 @@
+//! Structured error types for W3C WebAuthn Level 2/3 server-side verification.
+//!
+//! SECURITY DISCLAIMER: This library has NOT undergone an independent third-party
+//! security audit. Use in production systems at your own risk and ensure proper
+//! transport security (HTTPS), session binding, replay protection, and attestation
+//! policy enforcement.
+
+/// Classification of a WebAuthn verification or decoding failure.
+pub enum WebAuthnErrorKind {
+	InvalidChallenge
+	OriginMismatch
+	RpIdMismatch
+	UserNotPresent
+	UserNotVerified
+	ClonedAuthenticator
+	BadSignature
+	InvalidCbor
+	UnsupportedAlg
+	LimitExceeded
+}
+
+def WebAuthnErrorKind: ToString {
+	/// Returns a stable human-readable name for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidChallenge => "invalid challenge"
+			.OriginMismatch => "origin mismatch"
+			.RpIdMismatch => "rpId mismatch"
+			.UserNotPresent => "user not present"
+			.UserNotVerified => "user not verified"
+			.ClonedAuthenticator => "cloned authenticator"
+			.BadSignature => "bad signature"
+			.InvalidCbor => "invalid cbor"
+			.UnsupportedAlg => "unsupported algorithm"
+			.LimitExceeded => "limit exceeded"
+		}
+	}
+}
+
+/// Structured error returned by all fallible `webauthn` APIs.
+pub struct WebAuthnError {
+	pub kind: WebAuthnErrorKind
+	pub message: String
+}
+
+def WebAuthnError {
+	/// Creates a new `WebAuthnError` with `kind` and `message`.
+	pub fun New(kind: WebAuthnErrorKind, message: String) -> WebAuthnError {
+		WebAuthnError{ kind: kind; message: message }
+	}
+}
+
+def WebAuthnError: ToString {
+	/// Formats this error as `message`, or the `kind` name when `message` is empty.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() }
+		self.kind.ToString() + ": " + self.message
+	}
+}

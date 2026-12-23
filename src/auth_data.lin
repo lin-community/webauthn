@@ -1,0 +1,101 @@
+//! W3C WebAuthn `authenticatorData` binary parser and RP ID hash verifier.
+
+import msgpack
+import std.hash
+
+/// Parses raw WebAuthn `authenticatorData` bytes according to W3C WebAuthn §6.1.
+///
+/// Layout: `rpIdHash (32B) || flags (1B) || signCount (4B BE) [|| attestedCredentialData] [|| extensions]`.
+pub fun ParseAuthData(raw: Slice[U8]) -> ParsedAuthData ! WebAuthnError {
+	let totalLen = raw.Len()
+	if totalLen > MAX_AUTH_DATA_BYTES {
+		return .Err(WebAuthnError.New(.LimitExceeded, "authData exceeds maximum size"))
+	}
+	if totalLen < 37 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "authData too short (minimum 37 bytes)"))
+	}
+
+	let rpIdHash = ListFromSlice(raw[0..32])
+	let flags = raw[32]
+	let signCount = ReadBeU32(raw, 33)
+	var pos: I64 = 37
+	var credentialId: List[U8] = []
+	var publicKeyCose: List[U8] = []
+
+	let hasAttested = flags & FLAG_AT != 0u8
+	let hasExtensions = flags & FLAG_ED != 0u8
+
+	if hasAttested || hasExtensions {
+		let rawList = ListFromSlice(raw)
+		if hasAttested {
+			if totalLen < pos + 18 {
+				return .Err(WebAuthnError.New(.InvalidCbor, "truncated attested credential data header"))
+			}
+			// Skip 16-byte AAGUID at raw[pos..pos+16]
+			pos += 16
+			let credIdLen = ReadBeU16(raw, pos) as I64
+			pos += 2
+			if credIdLen == 0 {
+				return .Err(WebAuthnError.New(.InvalidCbor, "attested credentialId length must be > 0"))
+			}
+			if credIdLen > MAX_CREDENTIAL_ID_BYTES {
+				return .Err(WebAuthnError.New(.LimitExceeded, "credentialId exceeds WebAuthn 1023-byte limit"))
+			}
+			if pos + credIdLen >= totalLen {
+				return .Err(WebAuthnError.New(.InvalidCbor, "truncated attested credentialId or missing COSE public key"))
+			}
+			credentialId = ListFromSlice(raw[pos..pos + credIdLen])
+			pos += credIdLen
+
+			let coseStart = pos
+			let coseRes = match msgpack.DecodeCborAt(rawList, coseStart) {
+				.Ok(r) => r
+				.Err(e) => return .Err(MapCborDecodeError(e))
+			}
+			match coseRes.0 {
+				.Map(_) => {}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "credentialPublicKey must be a CBOR map"))
+			}
+			let coseEnd = coseRes.1
+			if coseEnd <= coseStart || coseEnd > totalLen {
+				return .Err(WebAuthnError.New(.InvalidCbor, "invalid COSE public key bounds in authData"))
+			}
+			publicKeyCose = ListFromSlice(raw[coseStart..coseEnd])
+			pos = coseEnd
+		}
+
+		if hasExtensions {
+			if pos >= totalLen {
+				return .Err(WebAuthnError.New(.InvalidCbor, "ED flag set but extension data is missing"))
+			}
+			let extRes = match msgpack.DecodeCborAt(rawList, pos) {
+				.Ok(r) => r
+				.Err(e) => return .Err(MapCborDecodeError(e))
+			}
+			match extRes.0 {
+				.Map(_) => {}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "authenticator extensions must be a CBOR map"))
+			}
+			pos = extRes.1
+		}
+	}
+
+	if pos != totalLen {
+		return .Err(WebAuthnError.New(.InvalidCbor, "unexpected trailing bytes in authData"))
+	}
+
+	.Ok(ParsedAuthData{
+		rpIdHash: rpIdHash
+		flags: flags
+		signCount: signCount
+		credentialId: credentialId
+		publicKeyCose: publicKeyCose
+	})
+}
+
+/// Computes `SHA-256(rpId)` and compares it in constant time to `rpIdHash`.
+fun VerifyRpIdHash(rpId: String, rpIdHash: Slice[U8]) -> Bool {
+	if rpId.Len() == 0 || rpIdHash.Len() != 32 { return false }
+	let digest = hash.Sha256(rpId.Bytes())
+	ConstantTimeEqual(digest.AsSlice(), rpIdHash)
+}

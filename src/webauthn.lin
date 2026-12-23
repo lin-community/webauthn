@@ -1,0 +1,374 @@
+//! Pure-Lin W3C WebAuthn Level 2/3 (Passkeys / FIDO2) server-side verification.
+//!
+//! SECURITY DISCLAIMER: This package has NOT undergone an independent third-party
+//! security audit. Review your deployment's TLS termination, challenge lifecycle,
+//! single-use enforcement, and attestation trust policy before production use.
+
+import msgpack
+import std.encoding
+import std.hash
+import std.json
+import std.rand
+
+/// Generates a 256-bit (32-byte) OS CSPRNG WebAuthn challenge encoded as unpadded Base64URL.
+pub fun GenerateChallenge() -> String ! WebAuthnError {
+	let raw = match rand.RandomBytes(32) {
+		.Ok(bs) => bs
+		.Err(e) => return .Err(WebAuthnError.New(.InvalidChallenge, "OS CSPRNG failed: " + e.ToString()))
+	}
+	if raw.Len() != 32 {
+		return .Err(WebAuthnError.New(.InvalidChallenge, "OS CSPRNG returned unexpected length"))
+	}
+	.Ok(encoding.Base64UrlEncode(raw.AsSlice()))
+}
+
+/// Strictly verifies WebAuthn `clientDataJSON` (`type`, `challenge` constant-time, `origin`, `crossOrigin`).
+pub fun VerifyClientData(clientDataJson: String, expectedType: String, expectedChallenge: String, expectedOrigins: List[String]) -> Unit ! WebAuthnError {
+	if clientDataJson.Len() > MAX_CLIENT_DATA_BYTES {
+		return .Err(WebAuthnError.New(.LimitExceeded, "clientDataJSON exceeds maximum size"))
+	}
+	if expectedType.Len() == 0 || expectedChallenge.Len() == 0 {
+		return .Err(WebAuthnError.New(.InvalidChallenge, "expectedType and expectedChallenge must be non-empty"))
+	}
+	if expectedOrigins.Len() == 0 {
+		return .Err(WebAuthnError.New(.OriginMismatch, "expectedOrigins must not be empty"))
+	}
+
+	let opts = json.ParseOptions{ allowDuplicateKeys: false; maxDepth: 16 }
+	let parsed = match json.ParseWith(clientDataJson, opts) {
+		.Ok(v) => v
+		.Err(e) => return .Err(WebAuthnError.New(.InvalidChallenge, "invalid clientDataJSON: " + e.ToString()))
+	}
+	let obj = match parsed {
+		.Obj(m) => m
+		_ => return .Err(WebAuthnError.New(.InvalidChallenge, "clientDataJSON must be a JSON object"))
+	}
+
+	let actualType = match obj.Get("type") {
+		.Some(v) => match v {
+			.Str(s) => s
+			_ => return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.type must be a string"))
+		}
+		.None => return .Err(WebAuthnError.New(.InvalidChallenge, "clientData missing type field"))
+	}
+	if !ConstantTimeEqual(actualType.Bytes(), expectedType.Bytes()) {
+		return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.type mismatch"))
+	}
+
+	let actualChallenge = match obj.Get("challenge") {
+		.Some(v) => match v {
+			.Str(s) => s
+			_ => return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.challenge must be a string"))
+		}
+		.None => return .Err(WebAuthnError.New(.InvalidChallenge, "clientData missing challenge field"))
+	}
+	if !ConstantTimeEqual(actualChallenge.Bytes(), expectedChallenge.Bytes()) {
+		return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.challenge mismatch"))
+	}
+
+	let actualOrigin = match obj.Get("origin") {
+		.Some(v) => match v {
+			.Str(s) => s
+			_ => return .Err(WebAuthnError.New(.OriginMismatch, "clientData.origin must be a string"))
+		}
+		.None => return .Err(WebAuthnError.New(.OriginMismatch, "clientData missing origin field"))
+	}
+	if actualOrigin.Len() == 0 {
+		return .Err(WebAuthnError.New(.OriginMismatch, "clientData.origin must not be empty"))
+	}
+
+	match obj.Get("crossOrigin") {
+		.Some(v) => match v {
+			.Bool(isCross) => if isCross {
+				return .Err(WebAuthnError.New(.OriginMismatch, "crossOrigin ceremonies are not permitted"))
+			}
+			_ => return .Err(WebAuthnError.New(.OriginMismatch, "clientData.crossOrigin must be a boolean"))
+		}
+		.None => {}
+	}
+
+	var originMatched = false
+	var i: I64 = 0
+	for i < expectedOrigins.Len() {
+		let candidate = expectedOrigins[i]
+		if candidate.Len() > 0 && ConstantTimeEqual(actualOrigin.Bytes(), candidate.Bytes()) {
+			originMatched = true
+		}
+		i += 1
+	}
+	if !originMatched {
+		return .Err(WebAuthnError.New(.OriginMismatch, "clientData.origin is not in expectedOrigins"))
+	}
+
+	.Ok(.())
+}
+
+fun CheckNoDuplicateTextKeys(entries: List[struct(msgpack.Value, msgpack.Value)], ctx: String) -> Unit ! WebAuthnError {
+	var seen: List[String] = List[String].WithCapacity(entries.Len())
+	var i: I64 = 0
+	for i < entries.Len() {
+		let key = match entries[i].0 {
+			.Str(s) => s
+			_ => return .Err(WebAuthnError.New(.InvalidCbor, ctx + " contains non-text map key"))
+		}
+		var j: I64 = 0
+		for j < seen.Len() {
+			if seen[j] == key {
+				return .Err(WebAuthnError.New(.InvalidCbor, ctx + " contains duplicate key: " + key))
+			}
+			j += 1
+		}
+		seen.Push(key)
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun VerifyPackedAttestation(attStmt: List[struct(msgpack.Value, msgpack.Value)], authDataBytes: Slice[U8], clientDataJson: String, credKey: ParsedCoseKey) -> Unit ! WebAuthnError {
+	try CheckNoDuplicateTextKeys(attStmt, "packed attStmt")
+
+	var hasAlg = false
+	var alg: I64 = 0
+	var hasSig = false
+	var sig: List[U8] = []
+	var hasX5c = false
+	var x5cEntries: List[msgpack.Value] = []
+	var hasEcdaa = false
+
+	var i: I64 = 0
+	for i < attStmt.Len() {
+		let pair = attStmt[i]
+		let key = match pair.0 {
+			.Str(s) => s
+			_ => return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt key must be text"))
+		}
+		if key == "alg" {
+			match pair.1 {
+				.Int(v) => {
+					alg = v
+					hasAlg = true
+				}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt.alg must be integer"))
+			}
+		} else if key == "sig" {
+			match pair.1 {
+				.Bin(bs) => {
+					sig = bs
+					hasSig = true
+				}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt.sig must be byte string"))
+			}
+		} else if key == "x5c" {
+			match pair.1 {
+				.Array(arr) => {
+					x5cEntries = arr
+					hasX5c = true
+				}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt.x5c must be array"))
+			}
+		} else if key == "ecdaaKeyId" {
+			hasEcdaa = true
+		}
+		i += 1
+	}
+
+	if hasEcdaa {
+		return .Err(WebAuthnError.New(.UnsupportedAlg, "packed ECDAA attestation is not supported"))
+	}
+	if !hasAlg || !hasSig {
+		return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt missing required alg or sig"))
+	}
+	if sig.Len() == 0 || sig.Len() > MAX_SIGNATURE_BYTES {
+		return .Err(WebAuthnError.New(.BadSignature, "packed attestation signature length invalid"))
+	}
+
+	let clientHash = hash.Sha256(clientDataJson.Bytes())
+	let signedData = ConcatSliceAndDigest(authDataBytes, clientHash.AsSlice())
+
+	if hasX5c {
+		if x5cEntries.Len() == 0 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt.x5c must not be empty"))
+		}
+		if x5cEntries.Len() > MAX_X5C_CERTS {
+			return .Err(WebAuthnError.New(.LimitExceeded, "packed attStmt.x5c exceeds maximum chain length"))
+		}
+		let leafDer = match x5cEntries[0] {
+			.Bin(bs) => bs
+			_ => return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt.x5c entries must be DER byte strings"))
+		}
+		var k: I64 = 1
+		for k < x5cEntries.Len() {
+			match x5cEntries[k] {
+				.Bin(_) => {}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt.x5c entries must be DER byte strings"))
+			}
+			k += 1
+		}
+		return VerifyX5cAttestationSignature(leafDer.AsSlice(), alg, signedData, sig)
+	}
+
+	// Self-attestation: alg MUST match the credential public key algorithm.
+	if alg != credKey.alg {
+		return .Err(WebAuthnError.New(.BadSignature, "packed self-attestation alg does not match credential key alg"))
+	}
+	VerifyParsedCoseSignature(credKey, signedData, sig)
+}
+
+/// Verifies a WebAuthn registration ceremony (`none` and `packed` attestation formats).
+pub fun FinishRegistration(cfg: WebAuthnConfig, expectedChallenge: String, clientDataJson: String, attestationObjectCbor: Slice[U8]) -> StoredCredential ! WebAuthnError {
+	if cfg.maxAttestationBytes <= 0 {
+		return .Err(WebAuthnError.New(.LimitExceeded, "maxAttestationBytes must be positive"))
+	}
+	if attestationObjectCbor.Len() > cfg.maxAttestationBytes {
+		return .Err(WebAuthnError.New(.LimitExceeded, "attestationObject exceeds maxAttestationBytes"))
+	}
+	if attestationObjectCbor.Len() == 0 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "empty attestationObject"))
+	}
+	if cfg.rpId.Len() == 0 {
+		return .Err(WebAuthnError.New(.RpIdMismatch, "config rpId must not be empty"))
+	}
+
+	try VerifyClientData(clientDataJson, "webauthn.create", expectedChallenge, cfg.expectedOrigins)
+
+	let cborList = ListFromSlice(attestationObjectCbor)
+	let decoded = match msgpack.DecodeCbor(cborList) {
+		.Ok(v) => v
+		.Err(e) => return .Err(MapCborDecodeError(e))
+	}
+	let entries = match decoded {
+		.Map(pairs) => pairs
+		_ => return .Err(WebAuthnError.New(.InvalidCbor, "attestationObject must be a CBOR map"))
+	}
+	try CheckNoDuplicateTextKeys(entries, "attestationObject")
+
+	var hasFmt = false
+	var fmt = ""
+	var hasAttStmt = false
+	var attStmt: List[struct(msgpack.Value, msgpack.Value)] = []
+	var hasAuthData = false
+	var authDataBytes: List[U8] = []
+
+	var i: I64 = 0
+	for i < entries.Len() {
+		let pair = entries[i]
+		let key = match pair.0 {
+			.Str(s) => s
+			_ => return .Err(WebAuthnError.New(.InvalidCbor, "attestationObject key must be text"))
+		}
+		if key == "fmt" {
+			match pair.1 {
+				.Str(s) => {
+					fmt = s
+					hasFmt = true
+				}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "attestationObject.fmt must be text"))
+			}
+		} else if key == "attStmt" {
+			match pair.1 {
+				.Map(m) => {
+					attStmt = m
+					hasAttStmt = true
+				}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "attestationObject.attStmt must be map"))
+			}
+		} else if key == "authData" {
+			match pair.1 {
+				.Bin(bs) => {
+					authDataBytes = bs
+					hasAuthData = true
+				}
+				_ => return .Err(WebAuthnError.New(.InvalidCbor, "attestationObject.authData must be byte string"))
+			}
+		}
+		i += 1
+	}
+
+	if !hasFmt || !hasAttStmt || !hasAuthData {
+		return .Err(WebAuthnError.New(.InvalidCbor, "attestationObject missing required fmt, attStmt, or authData"))
+	}
+
+	let parsed = try ParseAuthData(authDataBytes.AsSlice())
+	if !VerifyRpIdHash(cfg.rpId, parsed.rpIdHash.AsSlice()) {
+		return .Err(WebAuthnError.New(.RpIdMismatch, "authData rpIdHash does not match SHA-256(rpId)"))
+	}
+	if parsed.flags & FLAG_UP == 0u8 {
+		return .Err(WebAuthnError.New(.UserNotPresent, "authenticator UP flag is not set"))
+	}
+	if cfg.requireUserVerification && parsed.flags & FLAG_UV == 0u8 {
+		return .Err(WebAuthnError.New(.UserNotVerified, "authenticator UV flag is required but not set"))
+	}
+	if parsed.flags & FLAG_AT == 0u8 || parsed.credentialId.Len() == 0 || parsed.publicKeyCose.Len() == 0 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "registration authData missing attested credential data"))
+	}
+
+	let credKey = try ParseCosePublicKey(parsed.publicKeyCose.AsSlice())
+
+	if fmt == "none" {
+		if attStmt.Len() != 0 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "none attestation format requires empty attStmt"))
+		}
+	} else if fmt == "packed" {
+		try VerifyPackedAttestation(attStmt, authDataBytes.AsSlice(), clientDataJson, credKey)
+	} else {
+		return .Err(WebAuthnError.New(.UnsupportedAlg, "unsupported attestation format: " + fmt))
+	}
+
+	.Ok(StoredCredential{
+		credentialId: parsed.credentialId
+		publicKeyCose: parsed.publicKeyCose
+		signCount: parsed.signCount
+		alg: credKey.alg
+	})
+}
+
+/// Verifies a WebAuthn authentication assertion and returns the new `signCount`.
+///
+/// If either the stored or reported `signCount` is non-zero and `newSignCount <= stored.signCount`,
+/// returns `WebAuthnErrorKind.ClonedAuthenticator`.
+pub fun FinishAssertion(cfg: WebAuthnConfig, expectedChallenge: String, cred: StoredCredential, clientDataJson: String, authData: Slice[U8], signature: Slice[U8]) -> U32 ! WebAuthnError {
+	if cfg.maxAttestationBytes <= 0 {
+		return .Err(WebAuthnError.New(.LimitExceeded, "maxAttestationBytes must be positive"))
+	}
+	if authData.Len() > cfg.maxAttestationBytes {
+		return .Err(WebAuthnError.New(.LimitExceeded, "authData exceeds maxAttestationBytes"))
+	}
+	if signature.Len() == 0 {
+		return .Err(WebAuthnError.New(.BadSignature, "empty assertion signature"))
+	}
+	if signature.Len() > MAX_SIGNATURE_BYTES {
+		return .Err(WebAuthnError.New(.LimitExceeded, "assertion signature exceeds maximum size"))
+	}
+	if cfg.rpId.Len() == 0 {
+		return .Err(WebAuthnError.New(.RpIdMismatch, "config rpId must not be empty"))
+	}
+
+	try VerifyClientData(clientDataJson, "webauthn.get", expectedChallenge, cfg.expectedOrigins)
+
+	let parsed = try ParseAuthData(authData)
+	if !VerifyRpIdHash(cfg.rpId, parsed.rpIdHash.AsSlice()) {
+		return .Err(WebAuthnError.New(.RpIdMismatch, "authData rpIdHash does not match SHA-256(rpId)"))
+	}
+	if parsed.flags & FLAG_UP == 0u8 {
+		return .Err(WebAuthnError.New(.UserNotPresent, "authenticator UP flag is not set"))
+	}
+	if cfg.requireUserVerification && parsed.flags & FLAG_UV == 0u8 {
+		return .Err(WebAuthnError.New(.UserNotVerified, "authenticator UV flag is required but not set"))
+	}
+
+	let credKey = try ParseCosePublicKey(cred.publicKeyCose.AsSlice())
+	if credKey.alg != cred.alg {
+		return .Err(WebAuthnError.New(.BadSignature, "stored credential alg does not match COSE public key alg"))
+	}
+
+	let clientHash = hash.Sha256(clientDataJson.Bytes())
+	let signedData = ConcatSliceAndDigest(authData, clientHash.AsSlice())
+	let sigList = ListFromSlice(signature)
+	try VerifyParsedCoseSignature(credKey, signedData, sigList)
+
+	if (parsed.signCount != 0u32 || cred.signCount != 0u32) && parsed.signCount <= cred.signCount {
+		return .Err(WebAuthnError.New(.ClonedAuthenticator, "authenticator signature counter did not advance"))
+	}
+
+	.Ok(parsed.signCount)
+}
