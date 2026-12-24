@@ -11,7 +11,7 @@ fun TestBuildCoseEd25519(pub32: List[U8]) -> List[U8] {
 	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Int(1), msgpack.Value.Int(1)), .(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_EDDSA)), .(msgpack.Value.Int(-1), msgpack.Value.Int(6)), .(msgpack.Value.Int(-2), msgpack.Value.Bin(pub32))]
 	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
 		.Ok(bs) => bs
-		.Err(e) => panic ("encode ed25519 cose: " + e)
+		.Err(e) => panic ("encode ed25519 cose: " + e.ToString())
 	}
 }
 
@@ -21,7 +21,7 @@ fun TestBuildCoseEs256(pub65: List[U8]) -> List[U8] {
 	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Int(1), msgpack.Value.Int(2)), .(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_ES256)), .(msgpack.Value.Int(-1), msgpack.Value.Int(1)), .(msgpack.Value.Int(-2), msgpack.Value.Bin(x)), .(msgpack.Value.Int(-3), msgpack.Value.Bin(y))]
 	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
 		.Ok(bs) => bs
-		.Err(e) => panic ("encode es256 cose: " + e)
+		.Err(e) => panic ("encode es256 cose: " + e.ToString())
 	}
 }
 
@@ -29,7 +29,7 @@ fun TestBuildCoseRs256(modulus: List[U8], exponent: List[U8]) -> List[U8] {
 	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Int(1), msgpack.Value.Int(3)), .(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_RS256)), .(msgpack.Value.Int(-1), msgpack.Value.Bin(modulus)), .(msgpack.Value.Int(-2), msgpack.Value.Bin(exponent))]
 	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
 		.Ok(bs) => bs
-		.Err(e) => panic ("encode rs256 cose: " + e)
+		.Err(e) => panic ("encode rs256 cose: " + e.ToString())
 	}
 }
 
@@ -72,7 +72,7 @@ fun TestBuildAttestationObj(fmt: String, attStmt: List[struct(msgpack.Value, msg
 	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("fmt"), msgpack.Value.Str(fmt)), .(msgpack.Value.Str("attStmt"), msgpack.Value.Map(attStmt)), .(msgpack.Value.Str("authData"), msgpack.Value.Bin(authData))]
 	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
 		.Ok(bs) => bs
-		.Err(e) => panic ("encode attestationObject: " + e)
+		.Err(e) => panic ("encode attestationObject: " + e.ToString())
 	}
 }
 
@@ -89,7 +89,7 @@ fun TestMakeEd25519KeyPair(seedByte: U8) -> crypto.Ed25519KeyPair {
 	}
 	match crypto.Ed25519KeyPairFromSeed(seed) {
 		.Ok(kp) => kp
-		.Err(e) => panic ("ed25519 keygen: " + e)
+		.Err(e) => panic ("ed25519 keygen: " + e.ToString())
 	}
 }
 
@@ -98,7 +98,7 @@ fun TestEd25519SignData(kp: crypto.Ed25519KeyPair, authData: Slice[U8], clientDa
 	let msg = ConcatSliceAndDigest(authData, ch.AsSlice())
 	match kp.Sign(msg) {
 		.Ok(sig) => sig
-		.Err(e) => panic ("ed25519 sign: " + e)
+		.Err(e) => panic ("ed25519 sign: " + e.ToString())
 	}
 }
 
@@ -260,7 +260,7 @@ fun TestParseAuthDataVariants(t: ^testing.Test) {
 	let extBytes = match msgpack.EncodeCbor(msgpack.Value.Map(extMap)) {
 		.Ok(bs) => bs
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -371,7 +371,10 @@ fun TestPackedX5cAttestationEdDsa(t: ^testing.Test) {
 	let serial: List[U8] = [0x01u8, 0x02u8, 0x03u8]
 	let certDer = match asn1.BuildSelfSignedCertDer("WebAuthn Attestation", "WebAuthn Test CA", serial.AsSlice(), "260101000000Z", "270101000000Z", spki.AsSlice(), asn1.OID_ED25519, [], false, asn1.KEY_USAGE_DIGITAL_SIGNATURE, (tbs: Slice[U8]) => {
 		let msg = ListFromSlice(tbs)
-		attKp.Sign(msg)
+		match attKp.Sign(msg) {
+			.Ok(s) => .Ok(s)
+			.Err(e) => .Err(e.ToString())
+		}
 	}) {
 		.Ok(d) => d
 		.Err(e) => {
@@ -399,7 +402,12 @@ fun TestPackedX5cAttestationEdDsa(t: ^testing.Test) {
 	}
 
 	// CA=true leaf certificate must be rejected.
-	let caCertDer = match asn1.BuildSelfSignedCertDer("Bad CA", "Bad CA", serial.AsSlice(), "260101000000Z", "270101000000Z", spki.AsSlice(), asn1.OID_ED25519, [], true, asn1.KEY_USAGE_KEY_CERT_SIGN, (tbs: Slice[U8]) => { attKp.Sign(ListFromSlice(tbs)) }) {
+	let caCertDer = match asn1.BuildSelfSignedCertDer("Bad CA", "Bad CA", serial.AsSlice(), "260101000000Z", "270101000000Z", spki.AsSlice(), asn1.OID_ED25519, [], true, asn1.KEY_USAGE_KEY_CERT_SIGN, (tbs: Slice[U8]) => {
+		match attKp.Sign(ListFromSlice(tbs)) {
+			.Ok(s) => .Ok(s)
+			.Err(e) => .Err(e.ToString())
+		}
+	}) {
 		.Ok(d) => d
 		.Err(e) => {
 			t.Fail("build ca cert: " + e.ToString())

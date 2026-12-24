@@ -267,7 +267,7 @@ fun TestAdversarialCborAuthDataAndLimits(t: ^testing.Test) {
 	let dupCose = match msgpack.EncodeCbor(msgpack.Value.Map(dupCosePairs)) {
 		.Ok(bs) => bs
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -281,7 +281,7 @@ fun TestAdversarialCborAuthDataAndLimits(t: ^testing.Test) {
 	let es384Cose = match msgpack.EncodeCbor(msgpack.Value.Map(es384Pairs)) {
 		.Ok(bs) => bs
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -332,7 +332,7 @@ fun TestAdversarialCborAuthDataAndLimits(t: ^testing.Test) {
 	let badRsaCose = match msgpack.EncodeCbor(msgpack.Value.Map(badRsaPairs)) {
 		.Ok(bs) => bs
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}

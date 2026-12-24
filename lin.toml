@@ -1,6 +1,6 @@
 [package]
 name = "webauthn"
-version = "0.2.0"
+version = "0.2.1"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin W3C WebAuthn Level 2/3 (Passkeys / FIDO2) server-side verification library supporting ES256, EdDSA, and RS256."
@@ -8,7 +8,7 @@ description_zh = "纯 Lin 实现的 W3C WebAuthn Level 2/3（Passkeys / FIDO2）
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/msgpack" = ">=0.1.5"
-"lin-community/asn1" = ">=0.1.0"
-"lin-community/crypto" = ">=0.1.8"
-"lin-community/tls" = ">=0.2.1"
+"lin-community/msgpack" = ">=0.2.0"
+"lin-community/asn1" = ">=0.1.2"
+"lin-community/crypto" = ">=0.3.0"
+"lin-community/tls" = ">=0.3.6"
