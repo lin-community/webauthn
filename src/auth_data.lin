@@ -22,8 +22,8 @@ pub fun ParseAuthData(raw: Slice[U8]) -> ParsedAuthData ! WebAuthnError {
 	var credentialId: List[U8] = []
 	var publicKeyCose: List[U8] = []
 
-	let hasAttested = flags & FLAG_AT != 0u8
-	let hasExtensions = flags & FLAG_ED != 0u8
+	let hasAttested = (flags & FLAG_AT) != 0u8
+	let hasExtensions = (flags & FLAG_ED) != 0u8
 
 	if hasAttested || hasExtensions {
 		let rawList = ListFromSlice(raw)
@@ -95,7 +95,9 @@ pub fun ParseAuthData(raw: Slice[U8]) -> ParsedAuthData ! WebAuthnError {
 
 /// Computes `SHA-256(rpId)` and compares it in constant time to `rpIdHash`.
 fun VerifyRpIdHash(rpId: String, rpIdHash: Slice[U8]) -> Bool {
-	if rpId.Len() == 0 || rpIdHash.Len() != 32 { return false }
+	if rpId.Len() == 0 || rpIdHash.Len() != 32 {
+		return false
+	}
 	let digest = crypto.Sha256(rpId.Bytes())
 	crypto.ConstantTimeEq(digest.AsSlice(), rpIdHash)
 }

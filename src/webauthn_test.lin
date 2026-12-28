@@ -1,14 +1,19 @@
 @file:When(BuildTarget.IS_TEST)
 
 import asn1
-import crypto
 import msgpack
+import std.crypto
 import std.encoding
 import std.hash
 import std.testing
 
 fun TestBuildCoseEd25519(pub32: List[U8]) -> List[U8] {
-	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Int(1), msgpack.Value.Int(1)), .(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_EDDSA)), .(msgpack.Value.Int(-1), msgpack.Value.Int(6)), .(msgpack.Value.Int(-2), msgpack.Value.Bin(pub32))]
+	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [
+		.(msgpack.Value.Int(1), msgpack.Value.Int(1)),
+		.(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_EDDSA)),
+		.(msgpack.Value.Int(-1), msgpack.Value.Int(6)),
+		.(msgpack.Value.Int(-2), msgpack.Value.Bin(pub32)),
+	]
 	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
 		.Ok(bs) => bs
 		.Err(e) => panic ("encode ed25519 cose: " + e.ToString())
@@ -18,7 +23,13 @@ fun TestBuildCoseEd25519(pub32: List[U8]) -> List[U8] {
 fun TestBuildCoseEs256(pub65: List[U8]) -> List[U8] {
 	let x = ListFromSlice(pub65.AsSlice()[1..33])
 	let y = ListFromSlice(pub65.AsSlice()[33..65])
-	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Int(1), msgpack.Value.Int(2)), .(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_ES256)), .(msgpack.Value.Int(-1), msgpack.Value.Int(1)), .(msgpack.Value.Int(-2), msgpack.Value.Bin(x)), .(msgpack.Value.Int(-3), msgpack.Value.Bin(y))]
+	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [
+		.(msgpack.Value.Int(1), msgpack.Value.Int(2)),
+		.(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_ES256)),
+		.(msgpack.Value.Int(-1), msgpack.Value.Int(1)),
+		.(msgpack.Value.Int(-2), msgpack.Value.Bin(x)),
+		.(msgpack.Value.Int(-3), msgpack.Value.Bin(y)),
+	]
 	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
 		.Ok(bs) => bs
 		.Err(e) => panic ("encode es256 cose: " + e.ToString())
@@ -26,7 +37,12 @@ fun TestBuildCoseEs256(pub65: List[U8]) -> List[U8] {
 }
 
 fun TestBuildCoseRs256(modulus: List[U8], exponent: List[U8]) -> List[U8] {
-	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Int(1), msgpack.Value.Int(3)), .(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_RS256)), .(msgpack.Value.Int(-1), msgpack.Value.Bin(modulus)), .(msgpack.Value.Int(-2), msgpack.Value.Bin(exponent))]
+	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [
+		.(msgpack.Value.Int(1), msgpack.Value.Int(3)),
+		.(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_RS256)),
+		.(msgpack.Value.Int(-1), msgpack.Value.Bin(modulus)),
+		.(msgpack.Value.Int(-2), msgpack.Value.Bin(exponent)),
+	]
 	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
 		.Ok(bs) => bs
 		.Err(e) => panic ("encode rs256 cose: " + e.ToString())
@@ -34,9 +50,9 @@ fun TestBuildCoseRs256(modulus: List[U8], exponent: List[U8]) -> List[U8] {
 }
 
 fun TestPushBeU32(out: List[U8], v: U32) {
-	out.Push((v >> 24u32 & 0xFFu32) as U8)
-	out.Push((v >> 16u32 & 0xFFu32) as U8)
-	out.Push((v >> 8u32 & 0xFFu32) as U8)
+	out.Push(((v >> 24u32) & 0xFFu32) as U8)
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
 	out.Push((v & 0xFFu32) as U8)
 }
 
@@ -49,7 +65,13 @@ fun TestBuildAuthDataMinimal(rpId: String, flags: U8, signCount: U32) -> List[U8
 	out
 }
 
-fun TestBuildAuthDataAttested(rpId: String, flags: U8, signCount: U32, credId: Slice[U8], coseKey: Slice[U8]) -> List[U8] {
+fun TestBuildAuthDataAttested(
+	rpId: String,
+	flags: U8,
+	signCount: U32,
+	credId: Slice[U8],
+	coseKey: Slice[U8],
+) -> List[U8] {
 	let rpHash = hash.Sha256(rpId.Bytes())
 	let out = List[U8].WithCapacity(37 + 16 + 2 + credId.Len() + coseKey.Len())
 	out.AppendSlice(rpHash.AsSlice())
@@ -61,15 +83,23 @@ fun TestBuildAuthDataAttested(rpId: String, flags: U8, signCount: U32, credId: S
 		i += 1
 	}
 	let cidLen = credId.Len() as U16
-	out.Push((cidLen >> 8u16 & 0xFFu16) as U8)
+	out.Push(((cidLen >> 8u16) & 0xFFu16) as U8)
 	out.Push((cidLen & 0xFFu16) as U8)
 	out.AppendSlice(credId)
 	out.AppendSlice(coseKey)
 	out
 }
 
-fun TestBuildAttestationObj(fmt: String, attStmt: List[struct(msgpack.Value, msgpack.Value)], authData: List[U8]) -> List[U8] {
-	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("fmt"), msgpack.Value.Str(fmt)), .(msgpack.Value.Str("attStmt"), msgpack.Value.Map(attStmt)), .(msgpack.Value.Str("authData"), msgpack.Value.Bin(authData))]
+fun TestBuildAttestationObj(
+	fmt: String,
+	attStmt: List[struct(msgpack.Value, msgpack.Value)],
+	authData: List[U8],
+) -> List[U8] {
+	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [
+		.(msgpack.Value.Str("fmt"), msgpack.Value.Str(fmt)),
+		.(msgpack.Value.Str("attStmt"), msgpack.Value.Map(attStmt)),
+		.(msgpack.Value.Str("authData"), msgpack.Value.Bin(authData)),
+	]
 	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
 		.Ok(bs) => bs
 		.Err(e) => panic ("encode attestationObject: " + e.ToString())
@@ -77,28 +107,46 @@ fun TestBuildAttestationObj(fmt: String, attStmt: List[struct(msgpack.Value, msg
 }
 
 fun TestMakeClientData(typ: String, challenge: String, origin: String) -> String {
-	"{\"type\":\"" + typ + "\",\"challenge\":\"" + challenge + "\",\"origin\":\"" + origin + "\",\"crossOrigin\":false}"
+	#"{"type":""# + typ + #"","challenge":""# + challenge + #"","origin":""# + origin + #"","crossOrigin":false}"#
 }
 
-fun TestMakeEd25519KeyPair(seedByte: U8) -> crypto.Ed25519KeyPair {
-	let seed = List[U8].WithCapacity(32)
+struct TestEd25519KeyPair {
+	seed: Array[U8, 32]
+	publicKey: Array[U8, 32]
+}
+
+def TestEd25519KeyPair {
+	fun PublicKey(self) -> List[U8] {
+		let out = List[U8].WithCapacity(32)
+		out.AppendSlice(self.publicKey.AsSlice())
+		out
+	}
+
+	fun Sign(self, msg: List[U8]) -> List[U8] ! String {
+		let sig = crypto.Ed25519Sign(self.seed, msg.AsSlice())
+		let out = List[U8].WithCapacity(64)
+		out.AppendSlice(sig.AsSlice())
+		.Ok(out)
+	}
+}
+
+fun TestMakeEd25519KeyPair(seedByte: U8) -> TestEd25519KeyPair {
+	var seed = Array[U8, 32].Zero()
 	var i: I64 = 0
 	for i < 32 {
-		seed.Push((seedByte as I64 + i * 7 & 0xFF) as U8)
+		seed[i] = (seedByte as I64 + i * 7 & 0xFF) as U8
 		i += 1
 	}
-	match crypto.Ed25519KeyPairFromSeed(seed) {
-		.Ok(kp) => kp
-		.Err(e) => panic ("ed25519 keygen: " + e.ToString())
-	}
+	let pubKey = crypto.Ed25519PublicKey(seed)
+	TestEd25519KeyPair{ seed: seed; publicKey: pubKey }
 }
 
-fun TestEd25519SignData(kp: crypto.Ed25519KeyPair, authData: Slice[U8], clientDataJson: String) -> List[U8] {
+fun TestEd25519SignData(kp: TestEd25519KeyPair, authData: Slice[U8], clientDataJson: String) -> List[U8] {
 	let ch = hash.Sha256(clientDataJson.Bytes())
 	let msg = ConcatSliceAndDigest(authData, ch.AsSlice())
 	match kp.Sign(msg) {
 		.Ok(sig) => sig
-		.Err(e) => panic ("ed25519 sign: " + e.ToString())
+		.Err(e) => panic ("ed25519 sign: " + e)
 	}
 }
 
@@ -256,7 +304,9 @@ fun TestParseAuthDataVariants(t: ^testing.Test) {
 	let kp = TestMakeEd25519KeyPair(0x22u8)
 	let cose = TestBuildCoseEd25519(kp.PublicKey())
 	let credId: List[U8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
-	let extMap: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("credProps"), msgpack.Value.Bool(true))]
+	let extMap: List[struct(msgpack.Value, msgpack.Value)] = [
+		.(msgpack.Value.Str("credProps"), msgpack.Value.Bool(true)),
+	]
 	let extBytes = match msgpack.EncodeCbor(msgpack.Value.Map(extMap)) {
 		.Ok(bs) => bs
 		.Err(e) => {
@@ -264,7 +314,13 @@ fun TestParseAuthDataVariants(t: ^testing.Test) {
 			return
 		}
 	}
-	let adWithExt = TestBuildAuthDataAttested("example.com", FLAG_UP | FLAG_AT | FLAG_ED, 7u32, credId.AsSlice(), cose.AsSlice())
+	let adWithExt = TestBuildAuthDataAttested(
+		"example.com",
+		FLAG_UP | FLAG_AT | FLAG_ED,
+		7u32,
+		credId.AsSlice(),
+		cose.AsSlice(),
+	)
 	adWithExt.AppendSlice(extBytes.AsSlice())
 
 	match ParseAuthData(adWithExt.AsSlice()) {
@@ -287,7 +343,7 @@ fun TestVerifyClientDataValidCases(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 	// Absent crossOrigin is allowed.
-	let cd2 = "{\"type\":\"webauthn.get\",\"challenge\":\"" + chal + "\",\"origin\":\"https://a.example.com\"}"
+	let cd2 = #"{"type":"webauthn.get","challenge":""# + chal + #"","origin":"https://a.example.com"}"#
 	match VerifyClientData(cd2, "webauthn.get", chal, origins) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail(e.ToString())
@@ -298,7 +354,10 @@ fun TestVerifyClientDataValidCases(t: ^testing.Test) {
 fun TestRegistrationAndAssertionEdDsaRoundTrip(t: ^testing.Test) {
 	let kp = TestMakeEd25519KeyPair(0x33u8)
 	let cose = TestBuildCoseEd25519(kp.PublicKey())
-	let credId: List[U8] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8, 100u8, 110u8, 120u8, 130u8, 140u8, 150u8, 160u8]
+	let credId: List[U8] = [
+		10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8, 100u8, 110u8, 120u8, 130u8, 140u8,
+		150u8, 160u8,
+	]
 	let cfg = WebAuthnConfig{
 		rpId: "passkey.example.com"
 		rpName: "Passkey Demo"
@@ -307,7 +366,13 @@ fun TestRegistrationAndAssertionEdDsaRoundTrip(t: ^testing.Test) {
 	}
 	let regChal = "reg-challenge-0123456789abcdef-0123456789ab"
 	let regClientData = TestMakeClientData("webauthn.create", regChal, "https://passkey.example.com")
-	let regAuthData = TestBuildAuthDataAttested("passkey.example.com", FLAG_UP | FLAG_UV | FLAG_AT, 1u32, credId.AsSlice(), cose.AsSlice())
+	let regAuthData = TestBuildAuthDataAttested(
+		"passkey.example.com",
+		FLAG_UP | FLAG_UV | FLAG_AT,
+		1u32,
+		credId.AsSlice(),
+		cose.AsSlice(),
+	)
 
 	// 1. "none" attestation format
 	let attNone = TestBuildAttestationObj("none", [], regAuthData)
@@ -324,7 +389,10 @@ fun TestRegistrationAndAssertionEdDsaRoundTrip(t: ^testing.Test) {
 
 	// 2. "packed" self-attestation format
 	let selfSig = TestEd25519SignData(kp, regAuthData.AsSlice(), regClientData)
-	let packedStmt: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)), .(msgpack.Value.Str("sig"), msgpack.Value.Bin(selfSig))]
+	let packedStmt: List[struct(msgpack.Value, msgpack.Value)] = [
+		.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)),
+		.(msgpack.Value.Str("sig"), msgpack.Value.Bin(selfSig)),
+	]
 	let attPacked = TestBuildAttestationObj("packed", packedStmt, regAuthData)
 	match FinishRegistration(cfg, regChal, regClientData, attPacked.AsSlice()) {
 		.Ok(c) => t.Equal(c.alg, COSE_ALG_EDDSA)
@@ -369,13 +437,25 @@ fun TestPackedX5cAttestationEdDsa(t: ^testing.Test) {
 	let attPub = attKp.PublicKey()
 	let spki = TestBuildEd25519SpkiDer(attPub.AsSlice())
 	let serial: List[U8] = [0x01u8, 0x02u8, 0x03u8]
-	let certDer = match asn1.BuildSelfSignedCertDer("WebAuthn Attestation", "WebAuthn Test CA", serial.AsSlice(), "260101000000Z", "270101000000Z", spki.AsSlice(), asn1.OID_ED25519, [], false, asn1.KEY_USAGE_DIGITAL_SIGNATURE, (tbs: Slice[U8]) => {
-		let msg = ListFromSlice(tbs)
-		match attKp.Sign(msg) {
-			.Ok(s) => .Ok(s)
-			.Err(e) => .Err(e.ToString())
-		}
-	}) {
+	let certDer = match asn1.BuildSelfSignedCertDer(
+		"WebAuthn Attestation",
+		"WebAuthn Test CA",
+		serial.AsSlice(),
+		"260101000000Z",
+		"270101000000Z",
+		spki.AsSlice(),
+		asn1.OID_ED25519,
+		[],
+		false,
+		asn1.KEY_USAGE_DIGITAL_SIGNATURE,
+		(tbs: Slice[U8]) => {
+			let msg = ListFromSlice(tbs)
+			match attKp.Sign(msg) {
+				.Ok(s) => .Ok(s)
+				.Err(e) => .Err(e)
+			}
+		},
+	) {
 		.Ok(d) => d
 		.Err(e) => {
 			t.Fail("build x5c cert: " + e.ToString())
@@ -394,7 +474,11 @@ fun TestPackedX5cAttestationEdDsa(t: ^testing.Test) {
 	let credId: List[U8] = [7u8, 7u8, 7u8, 7u8]
 	let ad = TestBuildAuthDataAttested("x5c.example.com", FLAG_UP | FLAG_AT, 1u32, credId.AsSlice(), cose.AsSlice())
 	let sig = TestEd25519SignData(attKp, ad.AsSlice(), cd)
-	let x5cStmt: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)), .(msgpack.Value.Str("sig"), msgpack.Value.Bin(sig)), .(msgpack.Value.Str("x5c"), msgpack.Value.Array([msgpack.Value.Bin(certDer)]))]
+	let x5cStmt: List[struct(msgpack.Value, msgpack.Value)] = [
+		.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)),
+		.(msgpack.Value.Str("sig"), msgpack.Value.Bin(sig)),
+		.(msgpack.Value.Str("x5c"), msgpack.Value.Array([msgpack.Value.Bin(certDer)])),
+	]
 	let attObj = TestBuildAttestationObj("packed", x5cStmt, ad)
 	match FinishRegistration(cfg, chal, cd, attObj.AsSlice()) {
 		.Ok(c) => t.Equal(c.alg, COSE_ALG_EDDSA)
@@ -402,19 +486,35 @@ fun TestPackedX5cAttestationEdDsa(t: ^testing.Test) {
 	}
 
 	// CA=true leaf certificate must be rejected.
-	let caCertDer = match asn1.BuildSelfSignedCertDer("Bad CA", "Bad CA", serial.AsSlice(), "260101000000Z", "270101000000Z", spki.AsSlice(), asn1.OID_ED25519, [], true, asn1.KEY_USAGE_KEY_CERT_SIGN, (tbs: Slice[U8]) => {
-		match attKp.Sign(ListFromSlice(tbs)) {
-			.Ok(s) => .Ok(s)
-			.Err(e) => .Err(e.ToString())
-		}
-	}) {
+	let caCertDer = match asn1.BuildSelfSignedCertDer(
+		"Bad CA",
+		"Bad CA",
+		serial.AsSlice(),
+		"260101000000Z",
+		"270101000000Z",
+		spki.AsSlice(),
+		asn1.OID_ED25519,
+		[],
+		true,
+		asn1.KEY_USAGE_KEY_CERT_SIGN,
+		(tbs: Slice[U8]) => {
+			match attKp.Sign(ListFromSlice(tbs)) {
+				.Ok(s) => .Ok(s)
+				.Err(e) => .Err(e)
+			}
+		},
+	) {
 		.Ok(d) => d
 		.Err(e) => {
 			t.Fail("build ca cert: " + e.ToString())
 			return
 		}
 	}
-	let caStmt: List[struct(msgpack.Value, msgpack.Value)] = [.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)), .(msgpack.Value.Str("sig"), msgpack.Value.Bin(sig)), .(msgpack.Value.Str("x5c"), msgpack.Value.Array([msgpack.Value.Bin(caCertDer)]))]
+	let caStmt: List[struct(msgpack.Value, msgpack.Value)] = [
+		.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)),
+		.(msgpack.Value.Str("sig"), msgpack.Value.Bin(sig)),
+		.(msgpack.Value.Str("x5c"), msgpack.Value.Array([msgpack.Value.Bin(caCertDer)])),
+	]
 	let caObj = TestBuildAttestationObj("packed", caStmt, ad)
 	match FinishRegistration(cfg, chal, cd, caObj.AsSlice()) {
 		.Ok(_) => t.Fail("CA=true leaf cert must be rejected")
@@ -428,8 +528,14 @@ fun TestPackedX5cAttestationEdDsa(t: ^testing.Test) {
 @Test
 fun TestEs256AndRs256OpenSslVectors(t: ^testing.Test) {
 	// OpenSSL 3.5 ECDSA P-256 + SHA-256 DER vector
-	let p256Pub = TestMustHex(t, "04ec42986ba1b239aad4f6287a803a74e4ae2a7db2500999e995a3d21a2c147797dd9b0d2138f5baca2d3394d38ab132d698f35314c88f751a61eeb30a33d0e282")
-	let p256Sig = TestMustHex(t, "30450221009dc8e7e1e518dace07e0b80db40127300723c11a6cb5c19822776194a4ff7d2002200dfbea5654e7fc2e4541dadb495703b0aa1aad7af57e44c6956087ce0e4d932a")
+	let p256Pub = TestMustHex(
+		t,
+		"04ec42986ba1b239aad4f6287a803a74e4ae2a7db2500999e995a3d21a2c147797dd9b0d2138f5baca2d3394d38ab132d698f35314c88f751a61eeb30a33d0e282",
+	)
+	let p256Sig = TestMustHex(
+		t,
+		"30450221009dc8e7e1e518dace07e0b80db40127300723c11a6cb5c19822776194a4ff7d2002200dfbea5654e7fc2e4541dadb495703b0aa1aad7af57e44c6956087ce0e4d932a",
+	)
 	let msg = ListFromSlice(b"lin-tls-verify-vector")
 	let badMsg = ListFromSlice(b"lin-tls-verify-tamper")
 
@@ -454,9 +560,15 @@ fun TestEs256AndRs256OpenSslVectors(t: ^testing.Test) {
 	}
 
 	// OpenSSL 3.5 RSA-1024 PKCS#1 v1.5 SHA-256 vector
-	let rsaMod = TestMustHex(t, "c6802b9a70c57b2461bbe56936fa6e7fbbb6a6700ccfb516baeae779a8f1211748dc371adcec38ab6edc485c653b9b2f8174c06e0d9c681f0c706a6268f3bac8436fa7f8fb7215ca2b0955a44c2e55cbf53843d2448bd452852eec4a111fa0e0ed2dd12fd7c2c0ee113f693aded23738745372a4642041f0081645192d5f3203")
+	let rsaMod = TestMustHex(
+		t,
+		"c6802b9a70c57b2461bbe56936fa6e7fbbb6a6700ccfb516baeae779a8f1211748dc371adcec38ab6edc485c653b9b2f8174c06e0d9c681f0c706a6268f3bac8436fa7f8fb7215ca2b0955a44c2e55cbf53843d2448bd452852eec4a111fa0e0ed2dd12fd7c2c0ee113f693aded23738745372a4642041f0081645192d5f3203",
+	)
 	let rsaExp = TestMustHex(t, "010001")
-	let rsaSig = TestMustHex(t, "56a290ed16b6be56a0bc33e2dc649c1f57a4823640021b7645835eaa8aa96d48c405df3b556c841626aa66630d1005b8f030565dde4922cc465173e8dbd30473c44b1a64073990d66f80b9b08e993cfb572f9e081d437427cbf1087b2539ccfaec80ec86868e91e8dca16feb5e6bfb38427bfae69e0ac493516e9479387e155e")
+	let rsaSig = TestMustHex(
+		t,
+		"56a290ed16b6be56a0bc33e2dc649c1f57a4823640021b7645835eaa8aa96d48c405df3b556c841626aa66630d1005b8f030565dde4922cc465173e8dbd30473c44b1a64073990d66f80b9b08e993cfb572f9e081d437427cbf1087b2539ccfaec80ec86868e91e8dca16feb5e6bfb38427bfae69e0ac493516e9479387e155e",
+	)
 	let rs256Cose = TestBuildCoseRs256(rsaMod, rsaExp)
 	let rs256Key = match ParseCosePublicKey(rs256Cose.AsSlice()) {
 		.Ok(k) => k
@@ -487,13 +599,25 @@ fun TestEs256AndRs256OpenSslVectors(t: ^testing.Test) {
 	let cd = TestMakeClientData("webauthn.create", chal, "https://vectors.example.com")
 	let cid: List[U8] = [1u8, 2u8, 3u8, 4u8]
 
-	let esAd = TestBuildAuthDataAttested("vectors.example.com", FLAG_UP | FLAG_AT, 0u32, cid.AsSlice(), es256Cose.AsSlice())
+	let esAd = TestBuildAuthDataAttested(
+		"vectors.example.com",
+		FLAG_UP | FLAG_AT,
+		0u32,
+		cid.AsSlice(),
+		es256Cose.AsSlice(),
+	)
 	match FinishRegistration(cfg, chal, cd, TestBuildAttestationObj("none", [], esAd).AsSlice()) {
 		.Ok(c) => t.Equal(c.alg, COSE_ALG_ES256)
 		.Err(e) => t.Fail("ES256 registration failed: " + e.ToString())
 	}
 
-	let rsAd = TestBuildAuthDataAttested("vectors.example.com", FLAG_UP | FLAG_AT, 0u32, cid.AsSlice(), rs256Cose.AsSlice())
+	let rsAd = TestBuildAuthDataAttested(
+		"vectors.example.com",
+		FLAG_UP | FLAG_AT,
+		0u32,
+		cid.AsSlice(),
+		rs256Cose.AsSlice(),
+	)
 	match FinishRegistration(cfg, chal, cd, TestBuildAttestationObj("none", [], rsAd).AsSlice()) {
 		.Ok(c) => t.Equal(c.alg, COSE_ALG_RS256)
 		.Err(e) => t.Fail("RS256 registration failed: " + e.ToString())

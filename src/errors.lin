@@ -53,7 +53,9 @@ def WebAuthnError {
 def WebAuthnError: ToString {
 	/// Formats this error as `message`, or the `kind` name when `message` is empty.
 	pub fun ToString(self) -> String {
-		if self.message.Len() == 0 { return self.kind.ToString() }
+		if self.message.Len() == 0 {
+			return self.kind.ToString()
+		}
 		self.kind.ToString() + ": " + self.message
 	}
 }

@@ -12,7 +12,7 @@ import std.rand
 
 /// Generates a 256-bit (32-byte) OS CSPRNG WebAuthn challenge encoded as unpadded Base64URL.
 pub fun GenerateChallenge() -> String ! WebAuthnError {
-	let raw = match rand.RandomBytes(32) {
+	let raw = match rand.Bytes(32) {
 		.Ok(bs) => bs
 		.Err(e) => return .Err(WebAuthnError.New(.InvalidChallenge, "OS CSPRNG failed: " + e.ToString()))
 	}
@@ -23,7 +23,12 @@ pub fun GenerateChallenge() -> String ! WebAuthnError {
 }
 
 /// Strictly verifies WebAuthn `clientDataJSON` (`type`, `challenge` constant-time, `origin`, `crossOrigin`).
-pub fun VerifyClientData(clientDataJson: String, expectedType: String, expectedChallenge: String, expectedOrigins: List[String]) -> Unit ! WebAuthnError {
+pub fun VerifyClientData(
+	clientDataJson: String,
+	expectedType: String,
+	expectedChallenge: String,
+	expectedOrigins: List[String],
+) -> Unit ! WebAuthnError {
 	if clientDataJson.Len() > MAX_CLIENT_DATA_BYTES {
 		return .Err(WebAuthnError.New(.LimitExceeded, "clientDataJSON exceeds maximum size"))
 	}
@@ -34,7 +39,7 @@ pub fun VerifyClientData(clientDataJson: String, expectedType: String, expectedC
 		return .Err(WebAuthnError.New(.OriginMismatch, "expectedOrigins must not be empty"))
 	}
 
-	let opts = json.ParseOptions{ allowDuplicateKeys: false; maxDepth: 16 }
+	let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 16 }
 	let parsed = match json.ParseWith(clientDataJson, opts) {
 		.Ok(v) => v
 		.Err(e) => return .Err(WebAuthnError.New(.InvalidChallenge, "invalid clientDataJSON: " + e.ToString()))
@@ -104,7 +109,7 @@ pub fun VerifyClientData(clientDataJson: String, expectedType: String, expectedC
 }
 
 fun CheckNoDuplicateTextKeys(entries: List[struct(msgpack.Value, msgpack.Value)], ctx: String) -> Unit ! WebAuthnError {
-	var seen: List[String] = List[String].WithCapacity(entries.Len())
+	let seen: List[String] = List[String].WithCapacity(entries.Len())
 	var i: I64 = 0
 	for i < entries.Len() {
 		let key = match entries[i].0 {
@@ -124,7 +129,12 @@ fun CheckNoDuplicateTextKeys(entries: List[struct(msgpack.Value, msgpack.Value)]
 	.Ok(.())
 }
 
-fun VerifyPackedAttestation(attStmt: List[struct(msgpack.Value, msgpack.Value)], authDataBytes: Slice[U8], clientDataJson: String, credKey: ParsedCoseKey) -> Unit ! WebAuthnError {
+fun VerifyPackedAttestation(
+	attStmt: List[struct(msgpack.Value, msgpack.Value)],
+	authDataBytes: Slice[U8],
+	clientDataJson: String,
+	credKey: ParsedCoseKey,
+) -> Unit ! WebAuthnError {
 	try CheckNoDuplicateTextKeys(attStmt, "packed attStmt")
 
 	var hasAlg = false
@@ -215,7 +225,12 @@ fun VerifyPackedAttestation(attStmt: List[struct(msgpack.Value, msgpack.Value)],
 }
 
 /// Verifies a WebAuthn registration ceremony (`none` and `packed` attestation formats).
-pub fun FinishRegistration(cfg: WebAuthnConfig, expectedChallenge: String, clientDataJson: String, attestationObjectCbor: Slice[U8]) -> StoredCredential ! WebAuthnError {
+pub fun FinishRegistration(
+	cfg: WebAuthnConfig,
+	expectedChallenge: String,
+	clientDataJson: String,
+	attestationObjectCbor: Slice[U8],
+) -> StoredCredential ! WebAuthnError {
 	if cfg.maxAttestationBytes <= 0 {
 		return .Err(WebAuthnError.New(.LimitExceeded, "maxAttestationBytes must be positive"))
 	}
@@ -292,13 +307,13 @@ pub fun FinishRegistration(cfg: WebAuthnConfig, expectedChallenge: String, clien
 	if !VerifyRpIdHash(cfg.rpId, parsed.rpIdHash.AsSlice()) {
 		return .Err(WebAuthnError.New(.RpIdMismatch, "authData rpIdHash does not match SHA-256(rpId)"))
 	}
-	if parsed.flags & FLAG_UP == 0u8 {
+	if (parsed.flags & FLAG_UP) == 0u8 {
 		return .Err(WebAuthnError.New(.UserNotPresent, "authenticator UP flag is not set"))
 	}
-	if cfg.requireUserVerification && parsed.flags & FLAG_UV == 0u8 {
+	if cfg.requireUserVerification && (parsed.flags & FLAG_UV) == 0u8 {
 		return .Err(WebAuthnError.New(.UserNotVerified, "authenticator UV flag is required but not set"))
 	}
-	if parsed.flags & FLAG_AT == 0u8 || parsed.credentialId.Len() == 0 || parsed.publicKeyCose.Len() == 0 {
+	if (parsed.flags & FLAG_AT) == 0u8 || parsed.credentialId.Len() == 0 || parsed.publicKeyCose.Len() == 0 {
 		return .Err(WebAuthnError.New(.InvalidCbor, "registration authData missing attested credential data"))
 	}
 
@@ -326,7 +341,14 @@ pub fun FinishRegistration(cfg: WebAuthnConfig, expectedChallenge: String, clien
 ///
 /// If either the stored or reported `signCount` is non-zero and `newSignCount <= stored.signCount`,
 /// returns `WebAuthnErrorKind.ClonedAuthenticator`.
-pub fun FinishAssertion(cfg: WebAuthnConfig, expectedChallenge: String, cred: StoredCredential, clientDataJson: String, authData: Slice[U8], signature: Slice[U8]) -> U32 ! WebAuthnError {
+pub fun FinishAssertion(
+	cfg: WebAuthnConfig,
+	expectedChallenge: String,
+	cred: StoredCredential,
+	clientDataJson: String,
+	authData: Slice[U8],
+	signature: Slice[U8],
+) -> U32 ! WebAuthnError {
 	if cfg.maxAttestationBytes <= 0 {
 		return .Err(WebAuthnError.New(.LimitExceeded, "maxAttestationBytes must be positive"))
 	}
@@ -349,10 +371,10 @@ pub fun FinishAssertion(cfg: WebAuthnConfig, expectedChallenge: String, cred: St
 	if !VerifyRpIdHash(cfg.rpId, parsed.rpIdHash.AsSlice()) {
 		return .Err(WebAuthnError.New(.RpIdMismatch, "authData rpIdHash does not match SHA-256(rpId)"))
 	}
-	if parsed.flags & FLAG_UP == 0u8 {
+	if (parsed.flags & FLAG_UP) == 0u8 {
 		return .Err(WebAuthnError.New(.UserNotPresent, "authenticator UP flag is not set"))
 	}
-	if cfg.requireUserVerification && parsed.flags & FLAG_UV == 0u8 {
+	if cfg.requireUserVerification && (parsed.flags & FLAG_UV) == 0u8 {
 		return .Err(WebAuthnError.New(.UserNotVerified, "authenticator UV flag is required but not set"))
 	}
 
