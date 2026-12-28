@@ -1,5 +1,8 @@
 //! Configuration, credential, authenticator data types, and safe byte helpers.
 
+import core.bits
+import core.mem
+
 /// COSE algorithm identifier for ECDSA w/ SHA-256 over NIST P-256 (`secp256r1`).
 pub const COSE_ALG_ES256: I64 = -7
 
@@ -66,18 +69,43 @@ fun ListFromSlice(s: Slice[U8]) -> List[U8] {
 	out
 }
 
+@Inline
 fun ReadBeU16(s: Slice[U8], off: I64) -> U16 {
-	let b0 = s[off] as U16
-	let b1 = s[off + 1] as U16
-	(b0 << 8u16) | b1
+	if off < 0 || s.Len() - off < 2 {
+		panic "webauthn: ReadBeU16 out of bounds"
+	}
+	// SAFETY: overflow-safe subtraction check guarantees 2 readable bytes at `off`.
+	fixed (s) {
+		unsafe {
+			bits.SwapBytes16(mem.ReadUnaligned[U16]((s.AsPtr() + off) as *U16))
+		}
+	}
 }
 
+@Inline
 fun ReadBeU32(s: Slice[U8], off: I64) -> U32 {
-	let b0 = s[off] as U32
-	let b1 = s[off + 1] as U32
-	let b2 = s[off + 2] as U32
-	let b3 = s[off + 3] as U32
-	(b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+	if off < 0 || s.Len() - off < 4 {
+		panic "webauthn: ReadBeU32 out of bounds"
+	}
+	// SAFETY: overflow-safe subtraction check guarantees 4 readable bytes at `off`.
+	fixed (s) {
+		unsafe {
+			bits.SwapBytes32(mem.ReadUnaligned[U32]((s.AsPtr() + off) as *U32))
+		}
+	}
+}
+
+@Inline
+fun ReadBeU64(s: Slice[U8], off: I64) -> U64 {
+	if off < 0 || s.Len() - off < 8 {
+		panic "webauthn: ReadBeU64 out of bounds"
+	}
+	// SAFETY: overflow-safe subtraction check guarantees 8 readable bytes at `off`.
+	fixed (s) {
+		unsafe {
+			bits.SwapBytes64(mem.ReadUnaligned[U64]((s.AsPtr() + off) as *U64))
+		}
+	}
 }
 
 fun ConcatSliceAndDigest(prefix: Slice[U8], digest: Slice[U8]) -> List[U8] {

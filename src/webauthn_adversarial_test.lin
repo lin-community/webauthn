@@ -429,3 +429,67 @@ fun TestAdversarialEd25519SmallOrderRejected(t: ^testing.Test) {
 		.Err(_) => {}
 	}
 }
+
+@Test
+fun TestAdversarialDirectCborScannerAndCoseBoundaries(t: ^testing.Test) {
+	// 1. Indefinite-length CBOR map (0xBF) must be rejected in COSE key and authData.
+	let indefMap: List[U8] = [0xBFu8, 0xFFu8]
+	t.Assert(ParseCosePublicKey(indefMap.AsSlice()).IsErr())
+	t.Assert(SkipCborMap(indefMap.AsSlice(), 0, "not map").IsErr())
+
+	// 2. Deeply nested CBOR bomb (> MAX_CBOR_DEPTH = 32) must return LimitExceeded.
+	let deep: List[U8] = List[U8].WithCapacity(80)
+	for _ in 0..40 {
+		deep.Push(0xA1u8) // map(1)
+		deep.Push(0x00u8) // key 0
+	}
+	deep.Push(0x00u8)
+	match SkipCborMap(deep.AsSlice(), 0, "not map") {
+		.Ok(_) => t.Fail("deeply nested CBOR must be rejected")
+		.Err(e) => AssertErrKind(t, e, .LimitExceeded, "deep CBOR bomb")
+	}
+
+	// 3. Forged huge CBOR map pair count must be rejected without OOM.
+	let hugeMap: List[U8] = [0xBAu8, 0x7Fu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	t.Assert(ParseCosePublicKey(hugeMap.AsSlice()).IsErr())
+	t.Assert(SkipCborMap(hugeMap.AsSlice(), 0, "not map").IsErr())
+
+	// 4. Truncated COSE key at every byte offset must fail cleanly.
+	let kp = TestMakeEd25519KeyPair(0x88u8)
+	let validCose = TestBuildCoseEd25519(kp.PublicKey())
+	for cut in 0..validCose.Len() {
+		t.Assert(
+			ParseCosePublicKey(validCose.AsSlice()[0..cut]).IsErr(),
+			"truncated COSE accepted at " + cut.ToString(),
+		)
+	}
+	// Trailing byte after valid COSE key must be rejected.
+	let withTrail = ListFromSlice(validCose.AsSlice())
+	withTrail.Push(0x00u8)
+	t.Assert(ParseCosePublicKey(withTrail.AsSlice()).IsErr())
+
+	// 5. Boundary credentialId lengths (1, 7, 8, 15, 16, 17B) with attested COSE key round-trip cleanly.
+	for cidLen in [1, 7, 8, 15, 16, 17] {
+		let cid = List[U8].WithCapacity(cidLen)
+		for i in 0..cidLen {
+			cid.Push((i + 1) as U8)
+		}
+		let ad = TestBuildAuthDataAttested(
+			"boundary.example",
+			FLAG_UP | FLAG_AT,
+			7u32,
+			cid.AsSlice(),
+			validCose.AsSlice(),
+		)
+		let parsed = match ParseAuthData(ad.AsSlice()) {
+			.Ok(p) => p
+			.Err(e) => {
+				t.Fail("ParseAuthData failed for cidLen=" + cidLen.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		t.Equal(parsed.credentialId.Len(), cidLen)
+		t.Equal(parsed.publicKeyCose.Len(), validCose.Len())
+		t.Equal(parsed.signCount as I64, 7)
+	}
+}

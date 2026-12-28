@@ -1,7 +1,184 @@
-//! W3C WebAuthn `authenticatorData` binary parser and RP ID hash verifier.
+//! W3C WebAuthn `authenticatorData` binary parser, zero-alloc RFC 8949 CBOR validator, and RP ID hash verifier.
 
-import msgpack
 import std.crypto
+import std.strings
+
+const MAX_CBOR_DEPTH: I64 = 32
+
+fun ReadCborArg(raw: Slice[U8], pos: I64, ai: U8) -> struct(U64, I64) ! WebAuthnError {
+	let rem = raw.Len() - pos
+	if ai < 24u8 {
+		return .Ok(.(ai as U64, pos))
+	}
+	if ai == 24u8 {
+		if rem < 1 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR 1-byte argument"))
+		}
+		return .Ok(.(raw[pos] as U64, pos + 1))
+	}
+	if ai == 25u8 {
+		if rem < 2 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR 2-byte argument"))
+		}
+		return .Ok(.(ReadBeU16(raw, pos) as U64, pos + 2))
+	}
+	if ai == 26u8 {
+		if rem < 4 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR 4-byte argument"))
+		}
+		return .Ok(.(ReadBeU32(raw, pos) as U64, pos + 4))
+	}
+	if ai == 27u8 {
+		if rem < 8 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR 8-byte argument"))
+		}
+		return .Ok(.(ReadBeU64(raw, pos), pos + 8))
+	}
+	.Err(WebAuthnError.New(.InvalidCbor, "unsupported or indefinite CBOR additional info"))
+}
+
+fun ReadCborInt(raw: Slice[U8], pos: I64) -> struct(I64, I64) ! WebAuthnError {
+	if pos < 0 || pos >= raw.Len() {
+		return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR integer"))
+	}
+	let head = raw[pos]
+	let major = head >> 5u8
+	let ai = head & 0x1Fu8
+	if major != 0u8 && major != 1u8 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "expected CBOR integer"))
+	}
+	let argRes = try ReadCborArg(raw, pos + 1, ai)
+	let mag = argRes.0
+	let next = argRes.1
+	if major == 0u8 {
+		if mag > 9223372036854775807u64 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "CBOR unsigned integer overflows I64"))
+		}
+		return .Ok(.(mag as I64, next))
+	}
+	// Negative integer value is -1 - mag; minimum I64 is -(2^63) when mag == 2^63 - 1.
+	if mag > 9223372036854775807u64 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "CBOR negative integer overflows I64"))
+	}
+	.Ok(.(-1 - mag as I64, next))
+}
+
+fun SkipCborItem(raw: Slice[U8], start: I64, depth: I64) -> I64 ! WebAuthnError {
+	if depth > MAX_CBOR_DEPTH {
+		return .Err(WebAuthnError.New(.LimitExceeded, "CBOR nesting depth exceeded"))
+	}
+	let total = raw.Len()
+	if start < 0 || start >= total {
+		return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR item"))
+	}
+	let head = raw[start]
+	let major = head >> 5u8
+	let ai = head & 0x1Fu8
+	let bodyPos = start + 1
+
+	if major == 0u8 || major == 1u8 {
+		let argRes = try ReadCborArg(raw, bodyPos, ai)
+		return .Ok(argRes.1)
+	}
+	if major == 2u8 || major == 3u8 {
+		let argRes = try ReadCborArg(raw, bodyPos, ai)
+		let byteLen = argRes.0
+		let dataStart = argRes.1
+		let rem = total - dataStart
+		if byteLen > rem as U64 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR byte/text string"))
+		}
+		let dataEnd = dataStart + byteLen as I64
+		if major == 3u8 {
+			var allAscii = true
+			var k = dataStart
+			for k < dataEnd {
+				if (raw[k] & 0x80u8) != 0u8 {
+					allAscii = false
+					break
+				}
+				k += 1
+			}
+			if !allAscii && !String.FromBytes(raw[dataStart..dataEnd]).IsValidUtf8() {
+				return .Err(WebAuthnError.New(.InvalidCbor, "invalid UTF-8 in CBOR text string"))
+			}
+		}
+		return .Ok(dataEnd)
+	}
+	if major == 4u8 {
+		let argRes = try ReadCborArg(raw, bodyPos, ai)
+		let count = argRes.0
+		var cur = argRes.1
+		if count > (total - cur) as U64 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "CBOR array length exceeds remaining bytes"))
+		}
+		var i: U64 = 0u64
+		for i < count {
+			cur = try SkipCborItem(raw, cur, depth + 1)
+			i += 1u64
+		}
+		return .Ok(cur)
+	}
+	if major == 5u8 {
+		let argRes = try ReadCborArg(raw, bodyPos, ai)
+		let pairs = argRes.0
+		var cur = argRes.1
+		if pairs > ((total - cur) / 2) as U64 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "CBOR map length exceeds remaining bytes"))
+		}
+		var i: U64 = 0u64
+		for i < pairs {
+			cur = try SkipCborItem(raw, cur, depth + 1)
+			cur = try SkipCborItem(raw, cur, depth + 1)
+			i += 1u64
+		}
+		return .Ok(cur)
+	}
+	if major == 6u8 {
+		let argRes = try ReadCborArg(raw, bodyPos, ai)
+		return SkipCborItem(raw, argRes.1, depth + 1)
+	}
+	// major == 7: simple values and floats (no indefinite break 31).
+	let rem = total - bodyPos
+	if ai < 24u8 {
+		return .Ok(bodyPos)
+	}
+	if ai == 24u8 {
+		if rem < 1 || raw[bodyPos] < 32u8 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "invalid CBOR simple value"))
+		}
+		return .Ok(bodyPos + 1)
+	}
+	if ai == 25u8 {
+		if rem < 2 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR float16"))
+		}
+		return .Ok(bodyPos + 2)
+	}
+	if ai == 26u8 {
+		if rem < 4 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR float32"))
+		}
+		return .Ok(bodyPos + 4)
+	}
+	if ai == 27u8 {
+		if rem < 8 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR float64"))
+		}
+		return .Ok(bodyPos + 8)
+	}
+	.Err(WebAuthnError.New(.InvalidCbor, "invalid CBOR simple/break byte"))
+}
+
+fun SkipCborMap(raw: Slice[U8], start: I64, notMapMsg: String) -> I64 ! WebAuthnError {
+	if start < 0 || start >= raw.Len() {
+		return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR map"))
+	}
+	if (raw[start] >> 5u8) != 5u8 {
+		return .Err(WebAuthnError.New(.InvalidCbor, notMapMsg))
+	}
+	SkipCborItem(raw, start, 0)
+}
 
 /// Parses raw WebAuthn `authenticatorData` bytes according to W3C WebAuthn §6.1.
 ///
@@ -19,69 +196,62 @@ pub fun ParseAuthData(raw: Slice[U8]) -> ParsedAuthData ! WebAuthnError {
 	let flags = raw[32]
 	let signCount = ReadBeU32(raw, 33)
 	var pos: I64 = 37
-	var credentialId: List[U8] = []
-	var publicKeyCose: List[U8] = []
-
 	let hasAttested = (flags & FLAG_AT) != 0u8
 	let hasExtensions = (flags & FLAG_ED) != 0u8
+	var credStart: I64 = 0
+	var credEnd: I64 = 0
+	var coseStart: I64 = 0
+	var coseEnd: I64 = 0
 
-	if hasAttested || hasExtensions {
-		let rawList = ListFromSlice(raw)
-		if hasAttested {
-			if totalLen < pos + 18 {
-				return .Err(WebAuthnError.New(.InvalidCbor, "truncated attested credential data header"))
-			}
-			// Skip 16-byte AAGUID at raw[pos..pos+16]
-			pos += 16
-			let credIdLen = ReadBeU16(raw, pos) as I64
-			pos += 2
-			if credIdLen == 0 {
-				return .Err(WebAuthnError.New(.InvalidCbor, "attested credentialId length must be > 0"))
-			}
-			if credIdLen > MAX_CREDENTIAL_ID_BYTES {
-				return .Err(WebAuthnError.New(.LimitExceeded, "credentialId exceeds WebAuthn 1023-byte limit"))
-			}
-			if pos + credIdLen >= totalLen {
-				return .Err(WebAuthnError.New(.InvalidCbor, "truncated attested credentialId or missing COSE public key"))
-			}
-			credentialId = ListFromSlice(raw[pos..pos + credIdLen])
-			pos += credIdLen
-
-			let coseStart = pos
-			let coseRes = match msgpack.DecodeCborAt(rawList, coseStart) {
-				.Ok(r) => r
-				.Err(e) => return .Err(MapCborDecodeError(e))
-			}
-			match coseRes.0 {
-				.Map(_) => {}
-				_ => return .Err(WebAuthnError.New(.InvalidCbor, "credentialPublicKey must be a CBOR map"))
-			}
-			let coseEnd = coseRes.1
-			if coseEnd <= coseStart || coseEnd > totalLen {
-				return .Err(WebAuthnError.New(.InvalidCbor, "invalid COSE public key bounds in authData"))
-			}
-			publicKeyCose = ListFromSlice(raw[coseStart..coseEnd])
-			pos = coseEnd
+	if hasAttested {
+		if totalLen - pos < 18 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "truncated attested credential data header"))
 		}
-
-		if hasExtensions {
-			if pos >= totalLen {
-				return .Err(WebAuthnError.New(.InvalidCbor, "ED flag set but extension data is missing"))
-			}
-			let extRes = match msgpack.DecodeCborAt(rawList, pos) {
-				.Ok(r) => r
-				.Err(e) => return .Err(MapCborDecodeError(e))
-			}
-			match extRes.0 {
-				.Map(_) => {}
-				_ => return .Err(WebAuthnError.New(.InvalidCbor, "authenticator extensions must be a CBOR map"))
-			}
-			pos = extRes.1
+		// Skip 16-byte AAGUID at raw[pos..pos+16]
+		pos += 16
+		let credIdLen = ReadBeU16(raw, pos) as I64
+		pos += 2
+		if credIdLen == 0 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "attested credentialId length must be > 0"))
 		}
+		if credIdLen > MAX_CREDENTIAL_ID_BYTES {
+			return .Err(WebAuthnError.New(.LimitExceeded, "credentialId exceeds WebAuthn 1023-byte limit"))
+		}
+		if credIdLen >= totalLen - pos {
+			return .Err(WebAuthnError.New(.InvalidCbor, "truncated attested credentialId or missing COSE public key"))
+		}
+		credStart = pos
+		credEnd = pos + credIdLen
+		pos = credEnd
+
+		coseStart = pos
+		coseEnd = try SkipCborMap(raw, coseStart, "credentialPublicKey must be a CBOR map")
+		if coseEnd <= coseStart || coseEnd > totalLen {
+			return .Err(WebAuthnError.New(.InvalidCbor, "invalid COSE public key bounds in authData"))
+		}
+		pos = coseEnd
+	}
+
+	if hasExtensions {
+		if pos >= totalLen {
+			return .Err(WebAuthnError.New(.InvalidCbor, "ED flag set but extension data is missing"))
+		}
+		pos = try SkipCborMap(raw, pos, "authenticator extensions must be a CBOR map")
 	}
 
 	if pos != totalLen {
 		return .Err(WebAuthnError.New(.InvalidCbor, "unexpected trailing bytes in authData"))
+	}
+
+	let credentialId: List[U8] = if hasAttested {
+		ListFromSlice(raw[credStart..credEnd])
+	} else {
+		[]
+	}
+	let publicKeyCose: List[U8] = if hasAttested {
+		ListFromSlice(raw[coseStart..coseEnd])
+	} else {
+		[]
 	}
 
 	.Ok(ParsedAuthData{

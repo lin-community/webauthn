@@ -36,23 +36,46 @@ fun MapCborDecodeError(err: msgpack.MsgpackError) -> WebAuthnError {
 	}
 }
 
-/// Strictly parses a COSE_Key CBOR byte sequence supporting ES256 (-7), EdDSA (-8), and RS256 (-257).
+fun ReadCborBytesRange(raw: Slice[U8], pos: I64) -> struct(I64, I64, I64) ! WebAuthnError {
+	if pos < 0 || pos >= raw.Len() {
+		return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR byte string"))
+	}
+	let head = raw[pos]
+	if (head >> 5u8) != 2u8 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "expected CBOR byte string"))
+	}
+	let argRes = try ReadCborArg(raw, pos + 1, head & 0x1Fu8)
+	let byteLen = argRes.0
+	let dataStart = argRes.1
+	let rem = raw.Len() - dataStart
+	if byteLen > rem as U64 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR byte string payload"))
+	}
+	let dataEnd = dataStart + byteLen as I64
+	.Ok(.(dataStart, dataEnd, dataEnd))
+}
+
+/// Strictly parses a COSE_Key CBOR byte sequence supporting ES256 (-7), EdDSA (-8), and RS256 (-257)
+/// directly from `coseBytes` without intermediate `msgpack.Value` AST allocations.
 fun ParseCosePublicKey(coseBytes: Slice[U8]) -> ParsedCoseKey ! WebAuthnError {
-	if coseBytes.Len() == 0 {
+	let total = coseBytes.Len()
+	if total == 0 {
 		return .Err(WebAuthnError.New(.InvalidCbor, "empty COSE public key"))
 	}
-	if coseBytes.Len() > MAX_AUTH_DATA_BYTES {
+	if total > MAX_AUTH_DATA_BYTES {
 		return .Err(WebAuthnError.New(.LimitExceeded, "COSE public key exceeds maximum size"))
 	}
-	let raw = ListFromSlice(coseBytes)
-	let decoded = match msgpack.DecodeCbor(raw) {
-		.Ok(v) => v
-		.Err(e) => return .Err(MapCborDecodeError(e))
+	let head = coseBytes[0]
+	if (head >> 5u8) != 5u8 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "COSE key must be a CBOR map"))
 	}
-	let entries = match decoded {
-		.Map(pairs) => pairs
-		_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE key must be a CBOR map"))
+	let mapArg = try ReadCborArg(coseBytes, 1, head & 0x1Fu8)
+	let pairCountU64 = mapArg.0
+	var pos = mapArg.1
+	if pairCountU64 > ((total - pos) / 2) as U64 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "COSE key map length exceeds remaining bytes"))
 	}
+	let pairCount = pairCountU64 as I64
 
 	var hasKty = false
 	var kty: I64 = 0
@@ -60,79 +83,122 @@ fun ParseCosePublicKey(coseBytes: Slice[U8]) -> ParsedCoseKey ! WebAuthnError {
 	var alg: I64 = 0
 	var hasParam1 = false
 	var crv: I64 = 0
-	var rsaN: List[U8] = []
+	var rsaNStart: I64 = 0
+	var rsaNEnd: I64 = 0
+	var hasRsaN = false
 	var hasParam2 = false
-	var xBytes: List[U8] = []
-	var rsaE: List[U8] = []
+	var param2Start: I64 = 0
+	var param2End: I64 = 0
 	var hasParam3 = false
-	var yBytes: List[U8] = []
+	var param3Start: I64 = 0
+	var param3End: I64 = 0
 
-	let seenLabels: List[I64] = List[I64].WithCapacity(entries.Len())
+	// Track seen labels on the stack for <= 16 entries (all standard COSE keys have 4-6 entries).
+	var seenStack: Array[I64, 16] = Array[I64, 16].Zero()
+	var seenCount: I64 = 0
+	var seenOverflow: ?List[I64] = .None
+
 	var i: I64 = 0
-	for i < entries.Len() {
-		let pair = entries[i]
-		let label = match pair.0 {
-			.Int(n) => n
-			_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE key map contains non-integer label"))
+	for i < pairCount {
+		let labelRes = match ReadCborInt(coseBytes, pos) {
+			.Ok(r) => r
+			.Err(_) => return .Err(WebAuthnError.New(.InvalidCbor, "COSE key map contains non-integer label"))
 		}
-		var j: I64 = 0
-		for j < seenLabels.Len() {
-			if seenLabels[j] == label {
-				return .Err(WebAuthnError.New(.InvalidCbor, "duplicate label in COSE key map: " + label.ToString()))
+		let label = labelRes.0
+		pos = labelRes.1
+
+		if pairCount <= 16 {
+			var j: I64 = 0
+			for j < seenCount {
+				if seenStack[j] == label {
+					return .Err(WebAuthnError.New(.InvalidCbor, "duplicate label in COSE key map: " + label.ToString()))
+				}
+				j += 1
 			}
-			j += 1
+			seenStack[seenCount] = label
+			seenCount += 1
+		} else {
+			let list = match seenOverflow {
+				.Some(l) => l
+				.None => {
+					let l = List[I64].WithCapacity(pairCount)
+					seenOverflow = .Some(l)
+					l
+				}
+			}
+			var j: I64 = 0
+			for j < list.Len() {
+				if list[j] == label {
+					return .Err(WebAuthnError.New(.InvalidCbor, "duplicate label in COSE key map: " + label.ToString()))
+				}
+				j += 1
+			}
+			list.Push(label)
 		}
-		seenLabels.Push(label)
 
 		if label == COSE_LABEL_KTY {
-			match pair.1 {
-				.Int(v) => {
-					kty = v
-					hasKty = true
-				}
-				_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE kty must be integer"))
+			let vRes = match ReadCborInt(coseBytes, pos) {
+				.Ok(r) => r
+				.Err(_) => return .Err(WebAuthnError.New(.InvalidCbor, "COSE kty must be integer"))
 			}
+			kty = vRes.0
+			pos = vRes.1
+			hasKty = true
 		} else if label == COSE_LABEL_ALG {
-			match pair.1 {
-				.Int(v) => {
-					alg = v
-					hasAlg = true
-				}
-				_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE alg must be integer"))
+			let vRes = match ReadCborInt(coseBytes, pos) {
+				.Ok(r) => r
+				.Err(_) => return .Err(WebAuthnError.New(.InvalidCbor, "COSE alg must be integer"))
 			}
+			alg = vRes.0
+			pos = vRes.1
+			hasAlg = true
 		} else if label == COSE_LABEL_CRV_OR_N {
-			match pair.1 {
-				.Int(v) => {
-					crv = v
-					hasParam1 = true
-				}
-				.Bin(bs) => {
-					rsaN = bs
-					hasParam1 = true
-				}
-				_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -1 has invalid type"))
+			if pos >= total {
+				return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -1 truncated"))
+			}
+			let vmaj = coseBytes[pos] >> 5u8
+			if vmaj == 0u8 || vmaj == 1u8 {
+				let vRes = try ReadCborInt(coseBytes, pos)
+				crv = vRes.0
+				pos = vRes.1
+				hasParam1 = true
+			} else if vmaj == 2u8 {
+				let bRes = try ReadCborBytesRange(coseBytes, pos)
+				rsaNStart = bRes.0
+				rsaNEnd = bRes.1
+				pos = bRes.2
+				hasRsaN = true
+				hasParam1 = true
+			} else {
+				return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -1 has invalid type"))
 			}
 		} else if label == COSE_LABEL_X_OR_E {
-			match pair.1 {
-				.Bin(bs) => {
-					xBytes = bs
-					rsaE = bs
-					hasParam2 = true
-				}
-				_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -2 must be byte string"))
+			let bRes = match ReadCborBytesRange(coseBytes, pos) {
+				.Ok(r) => r
+				.Err(_) => return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -2 must be byte string"))
 			}
+			param2Start = bRes.0
+			param2End = bRes.1
+			pos = bRes.2
+			hasParam2 = true
 		} else if label == COSE_LABEL_Y {
-			match pair.1 {
-				.Bin(bs) => {
-					yBytes = bs
-					hasParam3 = true
-				}
-				_ => return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -3 must be byte string"))
+			let bRes = match ReadCborBytesRange(coseBytes, pos) {
+				.Ok(r) => r
+				.Err(_) => return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -3 must be byte string"))
 			}
+			param3Start = bRes.0
+			param3End = bRes.1
+			pos = bRes.2
+			hasParam3 = true
+		} else {
+			pos = try SkipCborItem(coseBytes, pos, 1)
 		}
 		i += 1
 	}
 
+	if pos != total {
+		return .Err(WebAuthnError.New(.InvalidCbor, "unexpected trailing bytes in COSE key"))
+	}
 	if !hasKty {
 		return .Err(WebAuthnError.New(.InvalidCbor, "COSE key missing kty (1)"))
 	}
@@ -144,16 +210,16 @@ fun ParseCosePublicKey(coseBytes: Slice[U8]) -> ParsedCoseKey ! WebAuthnError {
 		if kty != COSE_KTY_EC2 {
 			return .Err(WebAuthnError.New(.InvalidCbor, "ES256 key must have kty=2 (EC2)"))
 		}
-		if !hasParam1 || crv != COSE_CRV_P256 {
+		if !hasParam1 || hasRsaN || crv != COSE_CRV_P256 {
 			return .Err(WebAuthnError.New(.UnsupportedAlg, "ES256 key must use curve P-256 (crv=1)"))
 		}
-		if !hasParam2 || xBytes.Len() != 32 || !hasParam3 || yBytes.Len() != 32 {
+		if !hasParam2 || param2End - param2Start != 32 || !hasParam3 || param3End - param3Start != 32 {
 			return .Err(WebAuthnError.New(.InvalidCbor, "ES256 key requires 32-byte x and y coordinates"))
 		}
 		let pub65 = List[U8].WithCapacity(65)
 		pub65.Push(0x04u8)
-		pub65.AppendSlice(xBytes.AsSlice())
-		pub65.AppendSlice(yBytes.AsSlice())
+		pub65.AppendSlice(coseBytes[param2Start..param2End])
+		pub65.AppendSlice(coseBytes[param3Start..param3End])
 		return .Ok(ParsedCoseKey{
 			alg: COSE_ALG_ES256
 			ec2Pub65: pub65
@@ -167,10 +233,10 @@ fun ParseCosePublicKey(coseBytes: Slice[U8]) -> ParsedCoseKey ! WebAuthnError {
 		if kty != COSE_KTY_OKP {
 			return .Err(WebAuthnError.New(.InvalidCbor, "EdDSA key must have kty=1 (OKP)"))
 		}
-		if !hasParam1 || crv != COSE_CRV_ED25519 {
+		if !hasParam1 || hasRsaN || crv != COSE_CRV_ED25519 {
 			return .Err(WebAuthnError.New(.UnsupportedAlg, "EdDSA key must use curve Ed25519 (crv=6)"))
 		}
-		if !hasParam2 || xBytes.Len() != 32 {
+		if !hasParam2 || param2End - param2Start != 32 {
 			return .Err(WebAuthnError.New(.InvalidCbor, "EdDSA key requires 32-byte x coordinate"))
 		}
 		if hasParam3 {
@@ -179,7 +245,7 @@ fun ParseCosePublicKey(coseBytes: Slice[U8]) -> ParsedCoseKey ! WebAuthnError {
 		return .Ok(ParsedCoseKey{
 			alg: COSE_ALG_EDDSA
 			ec2Pub65: []
-			okpPub32: xBytes
+			okpPub32: ListFromSlice(coseBytes[param2Start..param2End])
 			rsaModulus: []
 			rsaExponent: []
 		})
@@ -189,21 +255,23 @@ fun ParseCosePublicKey(coseBytes: Slice[U8]) -> ParsedCoseKey ! WebAuthnError {
 		if kty != COSE_KTY_RSA {
 			return .Err(WebAuthnError.New(.InvalidCbor, "RS256 key must have kty=3 (RSA)"))
 		}
-		if !hasParam1 || rsaN.Len() < 64 || !hasParam2 || rsaE.Len() == 0 {
+		let nLen = rsaNEnd - rsaNStart
+		let eLen = param2End - param2Start
+		if !hasParam1 || !hasRsaN || nLen < 64 || !hasParam2 || eLen == 0 {
 			return .Err(WebAuthnError.New(.InvalidCbor, "RS256 key requires valid modulus n (>=64 bytes) and exponent e"))
 		}
 		if hasParam3 {
 			return .Err(WebAuthnError.New(.InvalidCbor, "RS256 key must not include y parameter"))
 		}
-		if rsaN[0] == 0u8 || rsaE[0] == 0u8 {
+		if coseBytes[rsaNStart] == 0u8 || coseBytes[param2Start] == 0u8 {
 			return .Err(WebAuthnError.New(.InvalidCbor, "RS256 modulus/exponent must not contain leading zero bytes"))
 		}
 		return .Ok(ParsedCoseKey{
 			alg: COSE_ALG_RS256
 			ec2Pub65: []
 			okpPub32: []
-			rsaModulus: rsaN
-			rsaExponent: rsaE
+			rsaModulus: ListFromSlice(coseBytes[rsaNStart..rsaNEnd])
+			rsaExponent: ListFromSlice(coseBytes[param2Start..param2End])
 		})
 	}
 
@@ -302,32 +370,40 @@ fun VerifyEd25519Strict(pubBytes: Slice[U8], message: Slice[U8], sigBytes: Slice
 	.Ok(.())
 }
 
-/// Verifies a signature using a parsed COSE public key over raw `message`.
+/// Verifies a signature using a parsed COSE public key over raw `message` and `signature` slices.
 /// WebAuthn ES256 signatures are already ASN.1 DER encoded and pass directly to `std.crypto.EcdsaP256VerifySha256`.
-fun VerifyParsedCoseSignature(key: ParsedCoseKey, message: List[U8], signature: List[U8]) -> Unit ! WebAuthnError {
+fun VerifyParsedCoseSignatureSlice(
+	key: ParsedCoseKey,
+	message: Slice[U8],
+	signature: Slice[U8],
+) -> Unit ! WebAuthnError {
 	if signature.Len() == 0 {
 		return .Err(WebAuthnError.New(.BadSignature, "empty signature"))
 	}
 	if key.alg == COSE_ALG_ES256 {
-		if !crypto.EcdsaP256VerifySha256(key.ec2Pub65.AsSlice(), message.AsSlice(), signature.AsSlice()) {
+		if !crypto.EcdsaP256VerifySha256(key.ec2Pub65.AsSlice(), message, signature) {
 			return .Err(WebAuthnError.New(.BadSignature, "ES256 signature verification failed"))
 		}
 		return .Ok(.())
 	}
 	if key.alg == COSE_ALG_EDDSA {
-		match VerifyEd25519Strict(key.okpPub32.AsSlice(), message.AsSlice(), signature.AsSlice()) {
+		match VerifyEd25519Strict(key.okpPub32.AsSlice(), message, signature) {
 			.Ok(_) => return .Ok(.())
 			.Err(e) => return .Err(WebAuthnError.New(.BadSignature, "EdDSA signature verification failed: " + e))
 		}
 	}
 	if key.alg == COSE_ALG_RS256 {
 		let rsaKey = crypto.RsaPublicKey{ n: key.rsaModulus; e: key.rsaExponent }
-		if !crypto.RsaVerifyPkcs1v15Sha256(rsaKey, message.AsSlice(), signature.AsSlice()) {
+		if !crypto.RsaVerifyPkcs1v15Sha256(rsaKey, message, signature) {
 			return .Err(WebAuthnError.New(.BadSignature, "RS256 signature verification failed"))
 		}
 		return .Ok(.())
 	}
 	.Err(WebAuthnError.New(.UnsupportedAlg, "unsupported COSE algorithm: " + key.alg.ToString()))
+}
+
+fun VerifyParsedCoseSignature(key: ParsedCoseKey, message: List[U8], signature: List[U8]) -> Unit ! WebAuthnError {
+	VerifyParsedCoseSignatureSlice(key, message.AsSlice(), signature.AsSlice())
 }
 
 fun StripDerUnsignedInt(raw: List[U8]) -> List[U8] ! WebAuthnError {

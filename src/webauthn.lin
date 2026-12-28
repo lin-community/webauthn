@@ -221,7 +221,7 @@ fun VerifyPackedAttestation(
 	if alg != credKey.alg {
 		return .Err(WebAuthnError.New(.BadSignature, "packed self-attestation alg does not match credential key alg"))
 	}
-	VerifyParsedCoseSignature(credKey, signedData, sig)
+	VerifyParsedCoseSignatureSlice(credKey, signedData.AsSlice(), sig.AsSlice())
 }
 
 /// Verifies a WebAuthn registration ceremony (`none` and `packed` attestation formats).
@@ -385,8 +385,7 @@ pub fun FinishAssertion(
 
 	let clientHash = crypto.Sha256(clientDataJson.Bytes())
 	let signedData = ConcatSliceAndDigest(authData, clientHash.AsSlice())
-	let sigList = ListFromSlice(signature)
-	try VerifyParsedCoseSignature(credKey, signedData, sigList)
+	try VerifyParsedCoseSignatureSlice(credKey, signedData.AsSlice(), signature)
 
 	if (parsed.signCount != 0u32 || cred.signCount != 0u32) && parsed.signCount <= cred.signCount {
 		return .Err(WebAuthnError.New(.ClonedAuthenticator, "authenticator signature counter did not advance"))
