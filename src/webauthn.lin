@@ -4,7 +4,7 @@
 //! security audit. Review your deployment's TLS termination, challenge lifecycle,
 //! single-use enforcement, and attestation trust policy before production use.
 
-import msgpack
+import cbor
 import std.crypto
 import std.encoding
 import std.json
@@ -108,12 +108,12 @@ pub fun VerifyClientData(
 	.Ok(.())
 }
 
-fun CheckNoDuplicateTextKeys(entries: List[struct(msgpack.Value, msgpack.Value)], ctx: String) -> Unit ! WebAuthnError {
+fun CheckNoDuplicateTextKeys(entries: List[cbor.CborMapEntry], ctx: String) -> Unit ! WebAuthnError {
 	let seen: List[String] = List[String].WithCapacity(entries.Len())
 	var i: I64 = 0
 	for i < entries.Len() {
-		let key = match entries[i].0 {
-			.Str(s) => s
+		let key = match entries[i].key {
+			.Text(s) => s
 			_ => return .Err(WebAuthnError.New(.InvalidCbor, ctx + " contains non-text map key"))
 		}
 		var j: I64 = 0
@@ -130,7 +130,7 @@ fun CheckNoDuplicateTextKeys(entries: List[struct(msgpack.Value, msgpack.Value)]
 }
 
 fun VerifyPackedAttestation(
-	attStmt: List[struct(msgpack.Value, msgpack.Value)],
+	attStmt: List[cbor.CborMapEntry],
 	authDataBytes: Slice[U8],
 	clientDataJson: String,
 	credKey: ParsedCoseKey,
@@ -142,34 +142,41 @@ fun VerifyPackedAttestation(
 	var hasSig = false
 	var sig: List[U8] = []
 	var hasX5c = false
-	var x5cEntries: List[msgpack.Value] = []
+	var x5cEntries: List[cbor.CborValue] = []
 	var hasEcdaa = false
 
 	var i: I64 = 0
 	for i < attStmt.Len() {
 		let pair = attStmt[i]
-		let key = match pair.0 {
-			.Str(s) => s
+		let key = match pair.key {
+			.Text(s) => s
 			_ => return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt key must be text"))
 		}
 		if key == "alg" {
-			match pair.1 {
-				.Int(v) => {
+			match pair.val {
+				.Unsigned(u) => {
+					if u > 0x7FFFFFFFFFFFFFFFu64 {
+						return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt.alg overflow"))
+					}
+					alg = u as I64
+					hasAlg = true
+				}
+				.NegInt(v) => {
 					alg = v
 					hasAlg = true
 				}
 				_ => return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt.alg must be integer"))
 			}
 		} else if key == "sig" {
-			match pair.1 {
-				.Bin(bs) => {
+			match pair.val {
+				.Bytes(bs) => {
 					sig = bs
 					hasSig = true
 				}
 				_ => return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt.sig must be byte string"))
 			}
 		} else if key == "x5c" {
-			match pair.1 {
+			match pair.val {
 				.Array(arr) => {
 					x5cEntries = arr
 					hasX5c = true
@@ -203,13 +210,13 @@ fun VerifyPackedAttestation(
 			return .Err(WebAuthnError.New(.LimitExceeded, "packed attStmt.x5c exceeds maximum chain length"))
 		}
 		let leafDer = match x5cEntries[0] {
-			.Bin(bs) => bs
+			.Bytes(bs) => bs
 			_ => return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt.x5c entries must be DER byte strings"))
 		}
 		var k: I64 = 1
 		for k < x5cEntries.Len() {
 			match x5cEntries[k] {
-				.Bin(_) => {}
+				.Bytes(_) => {}
 				_ => return .Err(WebAuthnError.New(.InvalidCbor, "packed attStmt.x5c entries must be DER byte strings"))
 			}
 			k += 1
@@ -246,8 +253,15 @@ pub fun FinishRegistration(
 
 	try VerifyClientData(clientDataJson, "webauthn.create", expectedChallenge, cfg.expectedOrigins)
 
-	let cborList = ListFromSlice(attestationObjectCbor)
-	let decoded = match msgpack.DecodeCbor(cborList) {
+	let decodeOpts = cbor.DecodeOptions{
+		maxDepth: 16
+		maxItems: 4096
+		maxBytes: cfg.maxAttestationBytes
+		allowIndefinite: false
+		strictCanonical: false
+		rejectDuplicateMapKeys: true
+	}
+	let decoded = match cbor.DecodeWithOptions(attestationObjectCbor, decodeOpts) {
 		.Ok(v) => v
 		.Err(e) => return .Err(MapCborDecodeError(e))
 	}
@@ -260,27 +274,27 @@ pub fun FinishRegistration(
 	var hasFmt = false
 	var fmt = ""
 	var hasAttStmt = false
-	var attStmt: List[struct(msgpack.Value, msgpack.Value)] = []
+	var attStmt: List[cbor.CborMapEntry] = []
 	var hasAuthData = false
 	var authDataBytes: List[U8] = []
 
 	var i: I64 = 0
 	for i < entries.Len() {
 		let pair = entries[i]
-		let key = match pair.0 {
-			.Str(s) => s
+		let key = match pair.key {
+			.Text(s) => s
 			_ => return .Err(WebAuthnError.New(.InvalidCbor, "attestationObject key must be text"))
 		}
 		if key == "fmt" {
-			match pair.1 {
-				.Str(s) => {
+			match pair.val {
+				.Text(s) => {
 					fmt = s
 					hasFmt = true
 				}
 				_ => return .Err(WebAuthnError.New(.InvalidCbor, "attestationObject.fmt must be text"))
 			}
 		} else if key == "attStmt" {
-			match pair.1 {
+			match pair.val {
 				.Map(m) => {
 					attStmt = m
 					hasAttStmt = true
@@ -288,8 +302,8 @@ pub fun FinishRegistration(
 				_ => return .Err(WebAuthnError.New(.InvalidCbor, "attestationObject.attStmt must be map"))
 			}
 		} else if key == "authData" {
-			match pair.1 {
-				.Bin(bs) => {
+			match pair.val {
+				.Bytes(bs) => {
 					authDataBytes = bs
 					hasAuthData = true
 				}

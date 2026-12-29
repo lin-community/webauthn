@@ -1,6 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
-import msgpack
+import cbor
 import std.testing
 
 fun ErrKindCode(k: WebAuthnErrorKind) -> I64 {
@@ -254,8 +254,8 @@ fun TestAdversarialCborAuthDataAndLimits(t: ^testing.Test) {
 	}
 
 	// 6. Non-empty attStmt with fmt="none"
-	let badNoneStmt: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Str("foo"), msgpack.Value.Int(1)),
+	let badNoneStmt: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Text("foo"); val: .Unsigned(1u64) },
 	]
 	let badNone = TestBuildAttestationObj("none", badNoneStmt, ad)
 	match FinishRegistration(cfg, chal, cd, badNone.AsSlice()) {
@@ -271,14 +271,14 @@ fun TestAdversarialCborAuthDataAndLimits(t: ^testing.Test) {
 	}
 
 	// 8. Duplicate key in COSE key map
-	let dupCosePairs: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Int(1), msgpack.Value.Int(1)),
-		.(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_EDDSA)),
-		.(msgpack.Value.Int(-1), msgpack.Value.Int(6)),
-		.(msgpack.Value.Int(-2), msgpack.Value.Bin(kp.PublicKey())),
-		.(msgpack.Value.Int(-2), msgpack.Value.Bin(kp.PublicKey())),
+	let dupCosePairs: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Unsigned(1u64); val: .Unsigned(1u64) },
+		cbor.CborMapEntry{ key: .Unsigned(3u64); val: .NegInt(COSE_ALG_EDDSA) },
+		cbor.CborMapEntry{ key: .NegInt(-1); val: .Unsigned(6u64) },
+		cbor.CborMapEntry{ key: .NegInt(-2); val: .Bytes(kp.PublicKey()) },
+		cbor.CborMapEntry{ key: .NegInt(-2); val: .Bytes(kp.PublicKey()) },
 	]
-	let dupCose = match msgpack.EncodeCbor(msgpack.Value.Map(dupCosePairs)) {
+	let dupCose = match cbor.Encode(.Map(dupCosePairs)) {
 		.Ok(bs) => bs
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -291,11 +291,11 @@ fun TestAdversarialCborAuthDataAndLimits(t: ^testing.Test) {
 	}
 
 	// 9. Unsupported COSE algorithm (-35 ES384)
-	let es384Pairs: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Int(1), msgpack.Value.Int(2)),
-		.(msgpack.Value.Int(3), msgpack.Value.Int(-35)),
+	let es384Pairs: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Unsigned(1u64); val: .Unsigned(2u64) },
+		cbor.CborMapEntry{ key: .Unsigned(3u64); val: .NegInt(-35) },
 	]
-	let es384Cose = match msgpack.EncodeCbor(msgpack.Value.Map(es384Pairs)) {
+	let es384Cose = match cbor.Encode(.Map(es384Pairs)) {
 		.Ok(bs) => bs
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -309,27 +309,27 @@ fun TestAdversarialCborAuthDataAndLimits(t: ^testing.Test) {
 
 	// 10. Packed self-attestation alg mismatch, ECDAA rejection, and empty x5c
 	let selfSig = TestEd25519SignData(kp, ad.AsSlice(), cd)
-	let algMismatchStmt: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_ES256)),
-		.(msgpack.Value.Str("sig"), msgpack.Value.Bin(selfSig)),
+	let algMismatchStmt: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Text("alg"); val: .NegInt(COSE_ALG_ES256) },
+		cbor.CborMapEntry{ key: .Text("sig"); val: .Bytes(selfSig) },
 	]
 	match FinishRegistration(cfg, chal, cd, TestBuildAttestationObj("packed", algMismatchStmt, ad).AsSlice()) {
 		.Ok(_) => t.Fail("packed self-attestation alg mismatch must fail")
 		.Err(e) => AssertErrKind(t, e, .BadSignature, "packed alg mismatch")
 	}
-	let ecdaaStmt: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)),
-		.(msgpack.Value.Str("sig"), msgpack.Value.Bin(selfSig)),
-		.(msgpack.Value.Str("ecdaaKeyId"), msgpack.Value.Bin([1u8, 2u8])),
+	let ecdaaStmt: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Text("alg"); val: .NegInt(COSE_ALG_EDDSA) },
+		cbor.CborMapEntry{ key: .Text("sig"); val: .Bytes(selfSig) },
+		cbor.CborMapEntry{ key: .Text("ecdaaKeyId"); val: .Bytes([1u8, 2u8]) },
 	]
 	match FinishRegistration(cfg, chal, cd, TestBuildAttestationObj("packed", ecdaaStmt, ad).AsSlice()) {
 		.Ok(_) => t.Fail("packed ECDAA must be rejected")
 		.Err(e) => AssertErrKind(t, e, .UnsupportedAlg, "packed ECDAA")
 	}
-	let emptyX5cStmt: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)),
-		.(msgpack.Value.Str("sig"), msgpack.Value.Bin(selfSig)),
-		.(msgpack.Value.Str("x5c"), msgpack.Value.Array([])),
+	let emptyX5cStmt: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Text("alg"); val: .NegInt(COSE_ALG_EDDSA) },
+		cbor.CborMapEntry{ key: .Text("sig"); val: .Bytes(selfSig) },
+		cbor.CborMapEntry{ key: .Text("x5c"); val: .Array([]) },
 	]
 	match FinishRegistration(cfg, chal, cd, TestBuildAttestationObj("packed", emptyX5cStmt, ad).AsSlice()) {
 		.Ok(_) => t.Fail("empty x5c must be rejected")
@@ -356,13 +356,13 @@ fun TestAdversarialCborAuthDataAndLimits(t: ^testing.Test) {
 		badMod.Push(0xAAu8)
 		r += 1
 	}
-	let badRsaPairs: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Int(1), msgpack.Value.Int(3)),
-		.(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_RS256)),
-		.(msgpack.Value.Int(-1), msgpack.Value.Bin(badMod)),
-		.(msgpack.Value.Int(-2), msgpack.Value.Bin([0x01u8, 0x00u8, 0x01u8])),
+	let badRsaPairs: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Unsigned(1u64); val: .Unsigned(3u64) },
+		cbor.CborMapEntry{ key: .Unsigned(3u64); val: .NegInt(COSE_ALG_RS256) },
+		cbor.CborMapEntry{ key: .NegInt(-1); val: .Bytes(badMod) },
+		cbor.CborMapEntry{ key: .NegInt(-2); val: .Bytes([0x01u8, 0x00u8, 0x01u8]) },
 	]
-	let badRsaCose = match msgpack.EncodeCbor(msgpack.Value.Map(badRsaPairs)) {
+	let badRsaCose = match cbor.Encode(.Map(badRsaPairs)) {
 		.Ok(bs) => bs
 		.Err(e) => {
 			t.Fail(e.ToString())

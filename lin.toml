@@ -8,6 +8,6 @@ description_zh = "纯 Lin 实现的 W3C WebAuthn Level 2/3（Passkeys / FIDO2）
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/msgpack" = ">=0.2.0"
+"lin-community/cbor" = ">=0.1.0"
 "lin-community/asn1" = ">=0.1.2"
 "lin-community/tls" = ">=0.5.0"

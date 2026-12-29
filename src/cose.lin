@@ -1,11 +1,11 @@
 //! RFC 9052 / RFC 8152 COSE public key decoding and signature verification dispatch.
 //!
-//! Reuses `msgpack.DecodeCbor` (RFC 8949), `std.crypto.EcdsaP256VerifySha256` (ASN.1 DER),
+//! Reuses `cbor` (RFC 8949), `std.crypto.EcdsaP256VerifySha256` (ASN.1 DER),
 //! `std.crypto.Ed25519Verify` (with small-order point rejection),
 //! `std.crypto.RsaVerifyPkcs1v15Sha256`, and `asn1.ParseX509Summary`.
 
 import asn1
-import msgpack
+import cbor
 import std.crypto
 
 const COSE_KTY_OKP: I64 = 1
@@ -29,9 +29,11 @@ struct ParsedCoseKey {
 	rsaExponent: List[U8]
 }
 
-fun MapCborDecodeError(err: msgpack.MsgpackError) -> WebAuthnError {
+fun MapCborDecodeError(err: cbor.CborError) -> WebAuthnError {
 	match err.kind {
-		.LimitExceeded => WebAuthnError.New(.LimitExceeded, err.message)
+		.SizeLimitExceeded => WebAuthnError.New(.LimitExceeded, err.message)
+		.ItemLimitExceeded => WebAuthnError.New(.LimitExceeded, err.message)
+		.DepthLimitExceeded => WebAuthnError.New(.LimitExceeded, err.message)
 		_ => WebAuthnError.New(.InvalidCbor, err.message)
 	}
 }
@@ -56,7 +58,7 @@ fun ReadCborBytesRange(raw: Slice[U8], pos: I64) -> struct(I64, I64, I64) ! WebA
 }
 
 /// Strictly parses a COSE_Key CBOR byte sequence supporting ES256 (-7), EdDSA (-8), and RS256 (-257)
-/// directly from `coseBytes` without intermediate `msgpack.Value` AST allocations.
+/// directly from `coseBytes` without intermediate `cbor.CborValue` AST allocations.
 fun ParseCosePublicKey(coseBytes: Slice[U8]) -> ParsedCoseKey ! WebAuthnError {
 	let total = coseBytes.Len()
 	if total == 0 {

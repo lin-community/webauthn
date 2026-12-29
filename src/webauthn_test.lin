@@ -1,20 +1,20 @@
 @file:When(BuildTarget.IS_TEST)
 
 import asn1
-import msgpack
+import cbor
 import std.crypto
 import std.encoding
 import std.hash
 import std.testing
 
 fun TestBuildCoseEd25519(pub32: List[U8]) -> List[U8] {
-	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Int(1), msgpack.Value.Int(1)),
-		.(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_EDDSA)),
-		.(msgpack.Value.Int(-1), msgpack.Value.Int(6)),
-		.(msgpack.Value.Int(-2), msgpack.Value.Bin(pub32)),
+	let pairs: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Unsigned(1u64); val: .Unsigned(1u64) },
+		cbor.CborMapEntry{ key: .Unsigned(3u64); val: .NegInt(COSE_ALG_EDDSA) },
+		cbor.CborMapEntry{ key: .NegInt(-1); val: .Unsigned(6u64) },
+		cbor.CborMapEntry{ key: .NegInt(-2); val: .Bytes(pub32) },
 	]
-	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
+	match cbor.Encode(.Map(pairs)) {
 		.Ok(bs) => bs
 		.Err(e) => panic ("encode ed25519 cose: " + e.ToString())
 	}
@@ -23,27 +23,27 @@ fun TestBuildCoseEd25519(pub32: List[U8]) -> List[U8] {
 fun TestBuildCoseEs256(pub65: List[U8]) -> List[U8] {
 	let x = ListFromSlice(pub65.AsSlice()[1..33])
 	let y = ListFromSlice(pub65.AsSlice()[33..65])
-	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Int(1), msgpack.Value.Int(2)),
-		.(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_ES256)),
-		.(msgpack.Value.Int(-1), msgpack.Value.Int(1)),
-		.(msgpack.Value.Int(-2), msgpack.Value.Bin(x)),
-		.(msgpack.Value.Int(-3), msgpack.Value.Bin(y)),
+	let pairs: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Unsigned(1u64); val: .Unsigned(2u64) },
+		cbor.CborMapEntry{ key: .Unsigned(3u64); val: .NegInt(COSE_ALG_ES256) },
+		cbor.CborMapEntry{ key: .NegInt(-1); val: .Unsigned(1u64) },
+		cbor.CborMapEntry{ key: .NegInt(-2); val: .Bytes(x) },
+		cbor.CborMapEntry{ key: .NegInt(-3); val: .Bytes(y) },
 	]
-	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
+	match cbor.Encode(.Map(pairs)) {
 		.Ok(bs) => bs
 		.Err(e) => panic ("encode es256 cose: " + e.ToString())
 	}
 }
 
 fun TestBuildCoseRs256(modulus: List[U8], exponent: List[U8]) -> List[U8] {
-	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Int(1), msgpack.Value.Int(3)),
-		.(msgpack.Value.Int(3), msgpack.Value.Int(COSE_ALG_RS256)),
-		.(msgpack.Value.Int(-1), msgpack.Value.Bin(modulus)),
-		.(msgpack.Value.Int(-2), msgpack.Value.Bin(exponent)),
+	let pairs: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Unsigned(1u64); val: .Unsigned(3u64) },
+		cbor.CborMapEntry{ key: .Unsigned(3u64); val: .NegInt(COSE_ALG_RS256) },
+		cbor.CborMapEntry{ key: .NegInt(-1); val: .Bytes(modulus) },
+		cbor.CborMapEntry{ key: .NegInt(-2); val: .Bytes(exponent) },
 	]
-	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
+	match cbor.Encode(.Map(pairs)) {
 		.Ok(bs) => bs
 		.Err(e) => panic ("encode rs256 cose: " + e.ToString())
 	}
@@ -90,17 +90,13 @@ fun TestBuildAuthDataAttested(
 	out
 }
 
-fun TestBuildAttestationObj(
-	fmt: String,
-	attStmt: List[struct(msgpack.Value, msgpack.Value)],
-	authData: List[U8],
-) -> List[U8] {
-	let pairs: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Str("fmt"), msgpack.Value.Str(fmt)),
-		.(msgpack.Value.Str("attStmt"), msgpack.Value.Map(attStmt)),
-		.(msgpack.Value.Str("authData"), msgpack.Value.Bin(authData)),
+fun TestBuildAttestationObj(fmt: String, attStmt: List[cbor.CborMapEntry], authData: List[U8]) -> List[U8] {
+	let pairs: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Text("fmt"); val: .Text(fmt) },
+		cbor.CborMapEntry{ key: .Text("attStmt"); val: .Map(attStmt) },
+		cbor.CborMapEntry{ key: .Text("authData"); val: .Bytes(authData) },
 	]
-	match msgpack.EncodeCbor(msgpack.Value.Map(pairs)) {
+	match cbor.Encode(.Map(pairs)) {
 		.Ok(bs) => bs
 		.Err(e) => panic ("encode attestationObject: " + e.ToString())
 	}
@@ -304,10 +300,10 @@ fun TestParseAuthDataVariants(t: ^testing.Test) {
 	let kp = TestMakeEd25519KeyPair(0x22u8)
 	let cose = TestBuildCoseEd25519(kp.PublicKey())
 	let credId: List[U8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
-	let extMap: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Str("credProps"), msgpack.Value.Bool(true)),
+	let extMap: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Text("credProps"); val: .Bool(true) },
 	]
-	let extBytes = match msgpack.EncodeCbor(msgpack.Value.Map(extMap)) {
+	let extBytes = match cbor.Encode(.Map(extMap)) {
 		.Ok(bs) => bs
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -389,9 +385,9 @@ fun TestRegistrationAndAssertionEdDsaRoundTrip(t: ^testing.Test) {
 
 	// 2. "packed" self-attestation format
 	let selfSig = TestEd25519SignData(kp, regAuthData.AsSlice(), regClientData)
-	let packedStmt: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)),
-		.(msgpack.Value.Str("sig"), msgpack.Value.Bin(selfSig)),
+	let packedStmt: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Text("alg"); val: .NegInt(COSE_ALG_EDDSA) },
+		cbor.CborMapEntry{ key: .Text("sig"); val: .Bytes(selfSig) },
 	]
 	let attPacked = TestBuildAttestationObj("packed", packedStmt, regAuthData)
 	match FinishRegistration(cfg, regChal, regClientData, attPacked.AsSlice()) {
@@ -474,10 +470,10 @@ fun TestPackedX5cAttestationEdDsa(t: ^testing.Test) {
 	let credId: List[U8] = [7u8, 7u8, 7u8, 7u8]
 	let ad = TestBuildAuthDataAttested("x5c.example.com", FLAG_UP | FLAG_AT, 1u32, credId.AsSlice(), cose.AsSlice())
 	let sig = TestEd25519SignData(attKp, ad.AsSlice(), cd)
-	let x5cStmt: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)),
-		.(msgpack.Value.Str("sig"), msgpack.Value.Bin(sig)),
-		.(msgpack.Value.Str("x5c"), msgpack.Value.Array([msgpack.Value.Bin(certDer)])),
+	let x5cStmt: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Text("alg"); val: .NegInt(COSE_ALG_EDDSA) },
+		cbor.CborMapEntry{ key: .Text("sig"); val: .Bytes(sig) },
+		cbor.CborMapEntry{ key: .Text("x5c"); val: .Array([.Bytes(certDer)]) },
 	]
 	let attObj = TestBuildAttestationObj("packed", x5cStmt, ad)
 	match FinishRegistration(cfg, chal, cd, attObj.AsSlice()) {
@@ -510,10 +506,10 @@ fun TestPackedX5cAttestationEdDsa(t: ^testing.Test) {
 			return
 		}
 	}
-	let caStmt: List[struct(msgpack.Value, msgpack.Value)] = [
-		.(msgpack.Value.Str("alg"), msgpack.Value.Int(COSE_ALG_EDDSA)),
-		.(msgpack.Value.Str("sig"), msgpack.Value.Bin(sig)),
-		.(msgpack.Value.Str("x5c"), msgpack.Value.Array([msgpack.Value.Bin(caCertDer)])),
+	let caStmt: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Text("alg"); val: .NegInt(COSE_ALG_EDDSA) },
+		cbor.CborMapEntry{ key: .Text("sig"); val: .Bytes(sig) },
+		cbor.CborMapEntry{ key: .Text("x5c"); val: .Array([.Bytes(caCertDer)]) },
 	]
 	let caObj = TestBuildAttestationObj("packed", caStmt, ad)
 	match FinishRegistration(cfg, chal, cd, caObj.AsSlice()) {
