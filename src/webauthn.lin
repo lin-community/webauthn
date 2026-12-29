@@ -22,6 +22,27 @@ pub fun GenerateChallenge() -> String ! WebAuthnError {
 	.Ok(encoding.Base64UrlEncode(raw.AsSlice()))
 }
 
+fun IsValidBase64UrlUnpadded(s: String) -> Bool {
+	let raw = s.Bytes()
+	let n = raw.Len()
+	if n == 0 || n % 4 == 1 {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = raw[i]
+		let isUpper = b >= b'A' && b <= b'Z'
+		let isLower = b >= b'a' && b <= b'z'
+		let isDigit = b >= b'0' && b <= b'9'
+		let isUrlSym = b == b'-' || b == b'_'
+		if !isUpper && !isLower && !isDigit && !isUrlSym {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
 /// Strictly verifies WebAuthn `clientDataJSON` (`type`, `challenge` constant-time, `origin`, `crossOrigin`).
 pub fun VerifyClientData(
 	clientDataJson: String,
@@ -32,8 +53,11 @@ pub fun VerifyClientData(
 	if clientDataJson.Len() > MAX_CLIENT_DATA_BYTES {
 		return .Err(WebAuthnError.New(.LimitExceeded, "clientDataJSON exceeds maximum size"))
 	}
-	if expectedType.Len() == 0 || expectedChallenge.Len() == 0 {
-		return .Err(WebAuthnError.New(.InvalidChallenge, "expectedType and expectedChallenge must be non-empty"))
+	if expectedType.Len() == 0 || !IsValidBase64UrlUnpadded(expectedChallenge) {
+		return .Err(WebAuthnError.New(
+			.InvalidChallenge,
+			"expectedType must be non-empty and expectedChallenge must be valid unpadded Base64URL",
+		))
 	}
 	if expectedOrigins.Len() == 0 {
 		return .Err(WebAuthnError.New(.OriginMismatch, "expectedOrigins must not be empty"))
@@ -66,6 +90,9 @@ pub fun VerifyClientData(
 			_ => return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.challenge must be a string"))
 		}
 		.None => return .Err(WebAuthnError.New(.InvalidChallenge, "clientData missing challenge field"))
+	}
+	if !IsValidBase64UrlUnpadded(actualChallenge) {
+		return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.challenge must be valid unpadded Base64URL"))
 	}
 	if !crypto.ConstantTimeEq(actualChallenge.Bytes(), expectedChallenge.Bytes()) {
 		return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.challenge mismatch"))
@@ -384,6 +411,9 @@ pub fun FinishAssertion(
 	let parsed = try ParseAuthData(authData)
 	if !VerifyRpIdHash(cfg.rpId, parsed.rpIdHash.AsSlice()) {
 		return .Err(WebAuthnError.New(.RpIdMismatch, "authData rpIdHash does not match SHA-256(rpId)"))
+	}
+	if (parsed.flags & FLAG_AT) != 0u8 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "assertion authData must not set AT flag"))
 	}
 	if (parsed.flags & FLAG_UP) == 0u8 {
 		return .Err(WebAuthnError.New(.UserNotPresent, "authenticator UP flag is not set"))

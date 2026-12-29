@@ -194,6 +194,10 @@ pub fun ParseAuthData(raw: Slice[U8]) -> ParsedAuthData ! WebAuthnError {
 
 	let rpIdHash = ListFromSlice(raw[0..32])
 	let flags = raw[32]
+	// W3C WebAuthn Level 3 §6.1 / §7.1 / §7.2: BS MUST NOT be set when BE is not set.
+	if (flags & FLAG_BE) == 0u8 && (flags & FLAG_BS) != 0u8 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "invalid authData flags: BS set without BE"))
+	}
 	let signCount = ReadBeU32(raw, 33)
 	var pos: I64 = 37
 	let hasAttested = (flags & FLAG_AT) != 0u8

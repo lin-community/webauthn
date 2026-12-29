@@ -21,6 +21,41 @@ const COSE_LABEL_CRV_OR_N: I64 = -1
 const COSE_LABEL_X_OR_E: I64 = -2
 const COSE_LABEL_Y: I64 = -3
 
+// NIST P-256 prime modulus p = 2^256 - 2^224 + 2^192 + 2^96 - 1 (big-endian).
+const P256_FIELD_PRIME_BE: Slice[U8] = [
+	0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+	0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+	0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+]
+
+fun IsP256CoordInField(coord: Slice[U8]) -> Bool {
+	if coord.Len() != 32 {
+		return false
+	}
+	var i: I64 = 0
+	for i < 32 {
+		if coord[i] < P256_FIELD_PRIME_BE[i] {
+			return true
+		}
+		if coord[i] > P256_FIELD_PRIME_BE[i] {
+			return false
+		}
+		i += 1
+	}
+	// coord == p is out of field.
+	false
+}
+
+fun IsAllZero32(coord: Slice[U8]) -> Bool {
+	var acc: U8 = 0u8
+	var i: I64 = 0
+	for i < coord.Len() {
+		acc = acc | coord[i]
+		i += 1
+	}
+	acc == 0u8
+}
+
 struct ParsedCoseKey {
 	alg: I64
 	ec2Pub65: List[U8]
@@ -218,10 +253,16 @@ fun ParseCosePublicKey(coseBytes: Slice[U8]) -> ParsedCoseKey ! WebAuthnError {
 		if !hasParam2 || param2End - param2Start != 32 || !hasParam3 || param3End - param3Start != 32 {
 			return .Err(WebAuthnError.New(.InvalidCbor, "ES256 key requires 32-byte x and y coordinates"))
 		}
+		let xSlice = coseBytes[param2Start..param2End]
+		let ySlice = coseBytes[param3Start..param3End]
+		if !IsP256CoordInField(xSlice) || !IsP256CoordInField(ySlice) ||
+				(IsAllZero32(xSlice) && IsAllZero32(ySlice)) {
+			return .Err(WebAuthnError.New(.InvalidCbor, "ES256 key coordinates are not valid P-256 field elements"))
+		}
 		let pub65 = List[U8].WithCapacity(65)
 		pub65.Push(0x04u8)
-		pub65.AppendSlice(coseBytes[param2Start..param2End])
-		pub65.AppendSlice(coseBytes[param3Start..param3End])
+		pub65.AppendSlice(xSlice)
+		pub65.AppendSlice(ySlice)
 		return .Ok(ParsedCoseKey{
 			alg: COSE_ALG_ES256
 			ec2Pub65: pub65
@@ -244,10 +285,14 @@ fun ParseCosePublicKey(coseBytes: Slice[U8]) -> ParsedCoseKey ! WebAuthnError {
 		if hasParam3 {
 			return .Err(WebAuthnError.New(.InvalidCbor, "EdDSA OKP key must not include y coordinate"))
 		}
+		let okpSlice = coseBytes[param2Start..param2End]
+		if IsEd25519SmallOrderPoint(okpSlice) {
+			return .Err(WebAuthnError.New(.InvalidCbor, "EdDSA public key is a small-order point"))
+		}
 		return .Ok(ParsedCoseKey{
 			alg: COSE_ALG_EDDSA
 			ec2Pub65: []
-			okpPub32: ListFromSlice(coseBytes[param2Start..param2End])
+			okpPub32: ListFromSlice(okpSlice)
 			rsaModulus: []
 			rsaExponent: []
 		})
@@ -259,14 +304,21 @@ fun ParseCosePublicKey(coseBytes: Slice[U8]) -> ParsedCoseKey ! WebAuthnError {
 		}
 		let nLen = rsaNEnd - rsaNStart
 		let eLen = param2End - param2Start
-		if !hasParam1 || !hasRsaN || nLen < 64 || !hasParam2 || eLen == 0 {
-			return .Err(WebAuthnError.New(.InvalidCbor, "RS256 key requires valid modulus n (>=64 bytes) and exponent e"))
+		if !hasParam1 || !hasRsaN || nLen < 64 || nLen > 1024 || !hasParam2 || eLen == 0 || eLen > 8 {
+			return .Err(WebAuthnError.New(
+				.InvalidCbor,
+				"RS256 key requires valid modulus n (64..=1024 bytes) and exponent e (1..=8 bytes)",
+			))
 		}
 		if hasParam3 {
 			return .Err(WebAuthnError.New(.InvalidCbor, "RS256 key must not include y parameter"))
 		}
 		if coseBytes[rsaNStart] == 0u8 || coseBytes[param2Start] == 0u8 {
 			return .Err(WebAuthnError.New(.InvalidCbor, "RS256 modulus/exponent must not contain leading zero bytes"))
+		}
+		if (coseBytes[rsaNEnd - 1] & 1u8) == 0u8 || (coseBytes[param2End - 1] & 1u8) == 0u8 ||
+				(eLen == 1 && coseBytes[param2Start] < 3u8) {
+			return .Err(WebAuthnError.New(.InvalidCbor, "RS256 modulus must be odd and exponent must be odd >= 3"))
 		}
 		return .Ok(ParsedCoseKey{
 			alg: COSE_ALG_RS256
@@ -416,6 +468,9 @@ fun StripDerUnsignedInt(raw: List[U8]) -> List[U8] ! WebAuthnError {
 		return .Err(WebAuthnError.New(.InvalidCbor, "negative DER INTEGER for RSA key parameter"))
 	}
 	if raw.Len() > 1 && raw[0] == 0u8 {
+		if (raw[1] & 0x80u8) == 0u8 {
+			return .Err(WebAuthnError.New(.InvalidCbor, "non-minimal leading zero in DER INTEGER"))
+		}
 		return .Ok(ListFromSlice(raw.AsSlice()[1..raw.Len()]))
 	}
 	.Ok(raw)
