@@ -6,9 +6,15 @@
 
 import cbor
 import std.crypto
-import std.encoding
 import std.json
 import std.rand
+
+const B64URL_ENC: Slice[U8] = [
+	b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H', b'I', b'J', b'K', b'L', b'M', b'N', b'O', b'P',
+	b'Q', b'R', b'S', b'T', b'U', b'V', b'W', b'X', b'Y', b'Z', b'a', b'b', b'c', b'd', b'e', b'f',
+	b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n', b'o', b'p', b'q', b'r', b's', b't', b'u', b'v',
+	b'w', b'x', b'y', b'z', b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'-', b'_',
+]
 
 /// Generates a 256-bit (32-byte) OS CSPRNG WebAuthn challenge encoded as unpadded Base64URL.
 pub fun GenerateChallenge() -> String ! WebAuthnError {
@@ -19,28 +25,300 @@ pub fun GenerateChallenge() -> String ! WebAuthnError {
 	if raw.Len() != 32 {
 		return .Err(WebAuthnError.New(.InvalidChallenge, "OS CSPRNG returned unexpected length"))
 	}
-	.Ok(encoding.Base64UrlEncode(raw.AsSlice()))
+	let enc = B64URL_ENC
+	var out: Array[U8, 43] = Array.Zero()
+	var si: I64 = 0
+	var di: I64 = 0
+	for si < 30 {
+		let b0 = raw[si] as U32
+		let b1 = raw[si + 1] as U32
+		let b2 = raw[si + 2] as U32
+		let v = (b0 << 16u32) | (b1 << 8u32) | b2
+		out[di] = enc[((v >> 18u32) & 0x3Fu32) as I64]
+		out[di + 1] = enc[((v >> 12u32) & 0x3Fu32) as I64]
+		out[di + 2] = enc[((v >> 6u32) & 0x3Fu32) as I64]
+		out[di + 3] = enc[(v & 0x3Fu32) as I64]
+		si += 3
+		di += 4
+	}
+	let t0 = raw[30] as U32
+	let t1 = raw[31] as U32
+	let tv = (t0 << 16u32) | (t1 << 8u32)
+	out[40] = enc[((tv >> 18u32) & 0x3Fu32) as I64]
+	out[41] = enc[((tv >> 12u32) & 0x3Fu32) as I64]
+	out[42] = enc[((tv >> 6u32) & 0x3Fu32) as I64]
+	.Ok(String.FromBytes(out.AsSlice()))
 }
 
-fun IsValidBase64UrlUnpadded(s: String) -> Bool {
-	let raw = s.Bytes()
+const B64URL_VALID: Slice[U8] = [
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+	1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+	1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+	1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+	1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@NoGC
+fun IsValidBase64UrlUnpaddedBytes(raw: Slice[U8]) -> Bool {
 	let n = raw.Len()
 	if n == 0 || n % 4 == 1 {
 		return false
 	}
+	let tbl = B64URL_VALID
 	var i: I64 = 0
 	for i < n {
-		let b = raw[i]
-		let isUpper = b >= b'A' && b <= b'Z'
-		let isLower = b >= b'a' && b <= b'z'
-		let isDigit = b >= b'0' && b <= b'9'
-		let isUrlSym = b == b'-' || b == b'_'
-		if !isUpper && !isLower && !isDigit && !isUrlSym {
+		if tbl[raw[i] as I64] == 0u8 {
 			return false
 		}
 		i += 1
 	}
 	true
+}
+
+fun IsValidBase64UrlUnpadded(s: String) -> Bool {
+	IsValidBase64UrlUnpaddedBytes(s.Bytes())
+}
+
+@Inline
+fun SkipJsonWs(raw: Slice[U8], start: I64) -> I64 {
+	let n = raw.Len()
+	var i = start
+	for i < n {
+		let b = raw[i]
+		if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+			i += 1
+		} else {
+			break
+		}
+	}
+	i
+}
+
+@Inline
+fun SliceBytesEq(a: Slice[U8], b: Slice[U8]) -> Bool {
+	a == b
+}
+
+/// Zero-alloc fast-path verifier for clean ASCII flat WebAuthn `clientDataJSON` objects.
+/// Returns `0` when verified OK, `-1` when caller must fall back to full `std.json.ParseWith`
+/// (e.g. escape sequences, non-ASCII bytes, nested objects/arrays, numbers, >16 keys, or syntax errors).
+fun TryVerifyClientDataFast(
+	raw: Slice[U8],
+	expectedType: Slice[U8],
+	expectedChallenge: Slice[U8],
+	expectedOrigins: List[String],
+) -> I64 ! WebAuthnError {
+	let n = raw.Len()
+	var pos = SkipJsonWs(raw, 0)
+	if pos >= n || raw[pos] != b'{' {
+		return .Ok(-1)
+	}
+	pos = SkipJsonWs(raw, pos + 1)
+	if pos >= n || raw[pos] == b'}' {
+		return .Ok(-1)
+	}
+
+	var keyStarts: Array[I64, 16] = Array.Zero()
+	var keyEnds: Array[I64, 16] = Array.Zero()
+	var keyCount: I64 = 0
+
+	var hasType = false
+	var typeStart: I64 = 0
+	var typeEnd: I64 = 0
+	var hasChal = false
+	var chalStart: I64 = 0
+	var chalEnd: I64 = 0
+	var hasOrig = false
+	var origStart: I64 = 0
+	var origEnd: I64 = 0
+	var crossOriginTrue = false
+
+	for {
+		if pos >= n || raw[pos] != b'"' {
+			return .Ok(-1)
+		}
+		if keyCount >= 16 {
+			return .Ok(-1)
+		}
+		let ks = pos + 1
+		pos = ks
+		for pos < n {
+			let b = raw[pos]
+			if b == b'"' {
+				break
+			}
+			if b < 0x20u8 || b >= 0x80u8 || b == b'\\' {
+				return .Ok(-1)
+			}
+			pos += 1
+		}
+		if pos >= n || raw[pos] != b'"' {
+			return .Ok(-1)
+		}
+		let ke = pos
+		pos = SkipJsonWs(raw, pos + 1)
+		if pos >= n || raw[pos] != b':' {
+			return .Ok(-1)
+		}
+		pos = SkipJsonWs(raw, pos + 1)
+		if pos >= n {
+			return .Ok(-1)
+		}
+
+		let keySlice = raw[ks..ke]
+		var ki: I64 = 0
+		for ki < keyCount {
+			if SliceBytesEq(raw[keyStarts[ki]..keyEnds[ki]], keySlice) {
+				// Duplicate key: let full parser produce exact error.
+				return .Ok(-1)
+			}
+			ki += 1
+		}
+		keyStarts[keyCount] = ks
+		keyEnds[keyCount] = ke
+		keyCount += 1
+
+		let bVal = raw[pos]
+		let kLen = ke - ks
+		let isTypeKey = kLen == 4 && SliceBytesEq(keySlice, "type".Bytes())
+		let isChalKey = kLen == 9 && SliceBytesEq(keySlice, "challenge".Bytes())
+		let isOrigKey = kLen == 6 && SliceBytesEq(keySlice, "origin".Bytes())
+		let isCrossKey = kLen == 11 && SliceBytesEq(keySlice, "crossOrigin".Bytes())
+
+		if bVal == b'"' {
+			let vs = pos + 1
+			pos = vs
+			for pos < n {
+				let b = raw[pos]
+				if b == b'"' {
+					break
+				}
+				if b < 0x20u8 || b >= 0x80u8 || b == b'\\' {
+					return .Ok(-1)
+				}
+				pos += 1
+			}
+			if pos >= n || raw[pos] != b'"' {
+				return .Ok(-1)
+			}
+			let ve = pos
+			pos += 1
+			if isTypeKey {
+				hasType = true
+				typeStart = vs
+				typeEnd = ve
+			} else if isChalKey {
+				hasChal = true
+				chalStart = vs
+				chalEnd = ve
+			} else if isOrigKey {
+				hasOrig = true
+				origStart = vs
+				origEnd = ve
+			} else if isCrossKey {
+				return .Err(WebAuthnError.New(.OriginMismatch, "clientData.crossOrigin must be a boolean"))
+			}
+		} else if bVal == b't' && pos + 4 <= n && raw[pos + 1] == b'r' && raw[pos + 2] == b'u' && raw[pos + 3] == b'e' {
+			pos += 4
+			if isTypeKey {
+				return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.type must be a string"))
+			}
+			if isChalKey {
+				return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.challenge must be a string"))
+			}
+			if isOrigKey {
+				return .Err(WebAuthnError.New(.OriginMismatch, "clientData.origin must be a string"))
+			}
+			if isCrossKey {
+				crossOriginTrue = true
+			}
+		} else if bVal == b'f' && pos + 5 <= n && raw[pos + 1] == b'a' && raw[pos + 2] == b'l' &&
+				raw[pos + 3] == b's' && raw[pos + 4] == b'e' {
+			pos += 5
+			if isTypeKey {
+				return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.type must be a string"))
+			}
+			if isChalKey {
+				return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.challenge must be a string"))
+			}
+			if isOrigKey {
+				return .Err(WebAuthnError.New(.OriginMismatch, "clientData.origin must be a string"))
+			}
+		} else if bVal == b'n' && pos + 4 <= n && raw[pos + 1] == b'u' && raw[pos + 2] == b'l' && raw[pos + 3] == b'l' {
+			pos += 4
+			if isTypeKey || isChalKey || isOrigKey || isCrossKey {
+				return .Ok(-1)
+			}
+		} else {
+			return .Ok(-1)
+		}
+
+		pos = SkipJsonWs(raw, pos)
+		if pos >= n {
+			return .Ok(-1)
+		}
+		if raw[pos] == b',' {
+			pos = SkipJsonWs(raw, pos + 1)
+			continue
+		}
+		if raw[pos] == b'}' {
+			pos = SkipJsonWs(raw, pos + 1)
+			if pos != n {
+				return .Ok(-1)
+			}
+			break
+		}
+		return .Ok(-1)
+	}
+
+	if !hasType {
+		return .Err(WebAuthnError.New(.InvalidChallenge, "clientData missing type field"))
+	}
+	if !crypto.ConstantTimeEq(raw[typeStart..typeEnd], expectedType) {
+		return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.type mismatch"))
+	}
+	if !hasChal {
+		return .Err(WebAuthnError.New(.InvalidChallenge, "clientData missing challenge field"))
+	}
+	let chalSlice = raw[chalStart..chalEnd]
+	if !crypto.ConstantTimeEq(chalSlice, expectedChallenge) {
+		if !IsValidBase64UrlUnpaddedBytes(chalSlice) {
+			return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.challenge must be valid unpadded Base64URL"))
+		}
+		return .Err(WebAuthnError.New(.InvalidChallenge, "clientData.challenge mismatch"))
+	}
+	if !hasOrig {
+		return .Err(WebAuthnError.New(.OriginMismatch, "clientData missing origin field"))
+	}
+	let origSlice = raw[origStart..origEnd]
+	if origSlice.Len() == 0 {
+		return .Err(WebAuthnError.New(.OriginMismatch, "clientData.origin must not be empty"))
+	}
+	if crossOriginTrue {
+		return .Err(WebAuthnError.New(.OriginMismatch, "crossOrigin ceremonies are not permitted"))
+	}
+	var originMatched = false
+	var i: I64 = 0
+	for i < expectedOrigins.Len() {
+		let candidate = expectedOrigins[i]
+		if candidate.Len() > 0 && crypto.ConstantTimeEq(origSlice, candidate.Bytes()) {
+			originMatched = true
+		}
+		i += 1
+	}
+	if !originMatched {
+		return .Err(WebAuthnError.New(.OriginMismatch, "clientData.origin is not in expectedOrigins"))
+	}
+	.Ok(0)
 }
 
 /// Strictly verifies WebAuthn `clientDataJSON` (`type`, `challenge` constant-time, `origin`, `crossOrigin`).
@@ -61,6 +339,16 @@ pub fun VerifyClientData(
 	}
 	if expectedOrigins.Len() == 0 {
 		return .Err(WebAuthnError.New(.OriginMismatch, "expectedOrigins must not be empty"))
+	}
+
+	let fastStatus = try TryVerifyClientDataFast(
+		clientDataJson.Bytes(),
+		expectedType.Bytes(),
+		expectedChallenge.Bytes(),
+		expectedOrigins,
+	)
+	if fastStatus == 0 {
+		return .Ok(.())
 	}
 
 	let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 16 }
@@ -408,32 +696,42 @@ pub fun FinishAssertion(
 
 	try VerifyClientData(clientDataJson, "webauthn.get", expectedChallenge, cfg.expectedOrigins)
 
-	let parsed = try ParseAuthData(authData)
-	if !VerifyRpIdHash(cfg.rpId, parsed.rpIdHash.AsSlice()) {
+	let header = try ParseAssertionAuthDataHeader(authData)
+	let flags = header.0
+	let newSignCount = header.1
+	if !VerifyRpIdHash(cfg.rpId, authData[0..32]) {
 		return .Err(WebAuthnError.New(.RpIdMismatch, "authData rpIdHash does not match SHA-256(rpId)"))
 	}
-	if (parsed.flags & FLAG_AT) != 0u8 {
-		return .Err(WebAuthnError.New(.InvalidCbor, "assertion authData must not set AT flag"))
-	}
-	if (parsed.flags & FLAG_UP) == 0u8 {
+	if (flags & FLAG_UP) == 0u8 {
 		return .Err(WebAuthnError.New(.UserNotPresent, "authenticator UP flag is not set"))
 	}
-	if cfg.requireUserVerification && (parsed.flags & FLAG_UV) == 0u8 {
+	if cfg.requireUserVerification && (flags & FLAG_UV) == 0u8 {
 		return .Err(WebAuthnError.New(.UserNotVerified, "authenticator UV flag is required but not set"))
 	}
 
-	let credKey = try ParseCosePublicKey(cred.publicKeyCose.AsSlice())
-	if credKey.alg != cred.alg {
-		return .Err(WebAuthnError.New(.BadSignature, "stored credential alg does not match COSE public key alg"))
+	let clientHash = crypto.Sha256(clientDataJson.Bytes())
+	let adLen = authData.Len()
+	if adLen + 32 <= 256 {
+		var signedBuf: Array[U8, 256] = Array.Zero()
+		var si: I64 = 0
+		for si < adLen {
+			signedBuf[si] = authData[si]
+			si += 1
+		}
+		var hi: I64 = 0
+		for hi < 32 {
+			signedBuf[adLen + hi] = clientHash[hi]
+			hi += 1
+		}
+		try VerifyCoseBytesSignature(cred.publicKeyCose.AsSlice(), cred.alg, signedBuf.AsSlice()[0..adLen + 32], signature)
+	} else {
+		let signedData = ConcatSliceAndDigest(authData, clientHash.AsSlice())
+		try VerifyCoseBytesSignature(cred.publicKeyCose.AsSlice(), cred.alg, signedData.AsSlice(), signature)
 	}
 
-	let clientHash = crypto.Sha256(clientDataJson.Bytes())
-	let signedData = ConcatSliceAndDigest(authData, clientHash.AsSlice())
-	try VerifyParsedCoseSignatureSlice(credKey, signedData.AsSlice(), signature)
-
-	if (parsed.signCount != 0u32 || cred.signCount != 0u32) && parsed.signCount <= cred.signCount {
+	if (newSignCount != 0u32 || cred.signCount != 0u32) && newSignCount <= cred.signCount {
 		return .Err(WebAuthnError.New(.ClonedAuthenticator, "authenticator signature counter did not advance"))
 	}
 
-	.Ok(parsed.signCount)
+	.Ok(newSignCount)
 }

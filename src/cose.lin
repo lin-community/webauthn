@@ -456,6 +456,193 @@ fun VerifyParsedCoseSignatureSlice(
 	.Err(WebAuthnError.New(.UnsupportedAlg, "unsupported COSE algorithm: " + key.alg.ToString()))
 }
 
+/// Zero-alloc EdDSA/ES256 COSE key parsing + signature verification directly on `coseBytes`.
+/// Falls back to `ParseCosePublicKey` + `VerifyParsedCoseSignatureSlice` for RS256 or >16-entry keys.
+fun VerifyCoseBytesSignature(
+	coseBytes: Slice[U8],
+	expectedAlg: I64,
+	message: Slice[U8],
+	signature: Slice[U8],
+) -> Unit ! WebAuthnError {
+	if expectedAlg == COSE_ALG_EDDSA || expectedAlg == COSE_ALG_ES256 {
+		let total = coseBytes.Len()
+		if total > 0 && total <= MAX_AUTH_DATA_BYTES && (coseBytes[0] >> 5u8) == 5u8 {
+			let mapArg = try ReadCborArg(coseBytes, 1, coseBytes[0] & 0x1Fu8)
+			let pairCountU64 = mapArg.0
+			var pos = mapArg.1
+			if pairCountU64 <= 16u64 && pairCountU64 <= ((total - pos) / 2) as U64 {
+				let pairCount = pairCountU64 as I64
+				var hasKty = false
+				var kty: I64 = 0
+				var hasAlg = false
+				var alg: I64 = 0
+				var hasParam1 = false
+				var crv: I64 = 0
+				var hasRsaN = false
+				var hasParam2 = false
+				var param2Start: I64 = 0
+				var param2End: I64 = 0
+				var hasParam3 = false
+				var param3Start: I64 = 0
+				var param3End: I64 = 0
+				var seenStack: Array[I64, 16] = Array.Zero()
+				var seenCount: I64 = 0
+				var i: I64 = 0
+				for i < pairCount {
+					let labelRes = match ReadCborInt(coseBytes, pos) {
+						.Ok(r) => r
+						.Err(_) => return .Err(WebAuthnError.New(.InvalidCbor, "COSE key map contains non-integer label"))
+					}
+					let label = labelRes.0
+					pos = labelRes.1
+					var j: I64 = 0
+					for j < seenCount {
+						if seenStack[j] == label {
+							return .Err(WebAuthnError.New(.InvalidCbor, "duplicate label in COSE key map: " + label.ToString()))
+						}
+						j += 1
+					}
+					seenStack[seenCount] = label
+					seenCount += 1
+					if label == COSE_LABEL_KTY {
+						let vRes = match ReadCborInt(coseBytes, pos) {
+							.Ok(r) => r
+							.Err(_) => return .Err(WebAuthnError.New(.InvalidCbor, "COSE kty must be integer"))
+						}
+						kty = vRes.0
+						pos = vRes.1
+						hasKty = true
+					} else if label == COSE_LABEL_ALG {
+						let vRes = match ReadCborInt(coseBytes, pos) {
+							.Ok(r) => r
+							.Err(_) => return .Err(WebAuthnError.New(.InvalidCbor, "COSE alg must be integer"))
+						}
+						alg = vRes.0
+						pos = vRes.1
+						hasAlg = true
+					} else if label == COSE_LABEL_CRV_OR_N {
+						if pos >= total {
+							return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -1 truncated"))
+						}
+						let vmaj = coseBytes[pos] >> 5u8
+						if vmaj == 0u8 || vmaj == 1u8 {
+							let vRes = try ReadCborInt(coseBytes, pos)
+							crv = vRes.0
+							pos = vRes.1
+							hasParam1 = true
+						} else if vmaj == 2u8 {
+							let bRes = try ReadCborBytesRange(coseBytes, pos)
+							pos = bRes.2
+							hasRsaN = true
+							hasParam1 = true
+						} else {
+							return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -1 has invalid type"))
+						}
+					} else if label == COSE_LABEL_X_OR_E {
+						let bRes = match ReadCborBytesRange(coseBytes, pos) {
+							.Ok(r) => r
+							.Err(_) => return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -2 must be byte string"))
+						}
+						param2Start = bRes.0
+						param2End = bRes.1
+						pos = bRes.2
+						hasParam2 = true
+					} else if label == COSE_LABEL_Y {
+						let bRes = match ReadCborBytesRange(coseBytes, pos) {
+							.Ok(r) => r
+							.Err(_) => return .Err(WebAuthnError.New(.InvalidCbor, "COSE parameter -3 must be byte string"))
+						}
+						param3Start = bRes.0
+						param3End = bRes.1
+						pos = bRes.2
+						hasParam3 = true
+					} else {
+						pos = try SkipCborItem(coseBytes, pos, 1)
+					}
+					i += 1
+				}
+				if pos != total {
+					return .Err(WebAuthnError.New(.InvalidCbor, "unexpected trailing bytes in COSE key"))
+				}
+				if !hasKty {
+					return .Err(WebAuthnError.New(.InvalidCbor, "COSE key missing kty (1)"))
+				}
+				if !hasAlg {
+					return .Err(WebAuthnError.New(.InvalidCbor, "COSE key missing alg (3)"))
+				}
+				if alg == COSE_ALG_EDDSA {
+					if kty != COSE_KTY_OKP {
+						return .Err(WebAuthnError.New(.InvalidCbor, "EdDSA key must have kty=1 (OKP)"))
+					}
+					if !hasParam1 || hasRsaN || crv != COSE_CRV_ED25519 {
+						return .Err(WebAuthnError.New(.UnsupportedAlg, "EdDSA key must use curve Ed25519 (crv=6)"))
+					}
+					if !hasParam2 || param2End - param2Start != 32 {
+						return .Err(WebAuthnError.New(.InvalidCbor, "EdDSA key requires 32-byte x coordinate"))
+					}
+					if hasParam3 {
+						return .Err(WebAuthnError.New(.InvalidCbor, "EdDSA OKP key must not include y coordinate"))
+					}
+					let okpSlice = coseBytes[param2Start..param2End]
+					if IsEd25519SmallOrderPoint(okpSlice) {
+						return .Err(WebAuthnError.New(.InvalidCbor, "EdDSA public key is a small-order point"))
+					}
+					if alg != expectedAlg {
+						return .Err(WebAuthnError.New(.BadSignature, "stored credential alg does not match COSE public key alg"))
+					}
+					if signature.Len() == 0 {
+						return .Err(WebAuthnError.New(.BadSignature, "empty signature"))
+					}
+					match VerifyEd25519Strict(okpSlice, message, signature) {
+						.Ok(_) => return .Ok(.())
+						.Err(e) => return .Err(WebAuthnError.New(.BadSignature, "EdDSA signature verification failed: " + e))
+					}
+				}
+				if alg == COSE_ALG_ES256 {
+					if kty != COSE_KTY_EC2 {
+						return .Err(WebAuthnError.New(.InvalidCbor, "ES256 key must have kty=2 (EC2)"))
+					}
+					if !hasParam1 || hasRsaN || crv != COSE_CRV_P256 {
+						return .Err(WebAuthnError.New(.UnsupportedAlg, "ES256 key must use curve P-256 (crv=1)"))
+					}
+					if !hasParam2 || param2End - param2Start != 32 || !hasParam3 || param3End - param3Start != 32 {
+						return .Err(WebAuthnError.New(.InvalidCbor, "ES256 key requires 32-byte x and y coordinates"))
+					}
+					let xSlice = coseBytes[param2Start..param2End]
+					let ySlice = coseBytes[param3Start..param3End]
+					if !IsP256CoordInField(xSlice) || !IsP256CoordInField(ySlice) ||
+							(IsAllZero32(xSlice) && IsAllZero32(ySlice)) {
+						return .Err(WebAuthnError.New(.InvalidCbor, "ES256 key coordinates are not valid P-256 field elements"))
+					}
+					if alg != expectedAlg {
+						return .Err(WebAuthnError.New(.BadSignature, "stored credential alg does not match COSE public key alg"))
+					}
+					if signature.Len() == 0 {
+						return .Err(WebAuthnError.New(.BadSignature, "empty signature"))
+					}
+					var pub65: Array[U8, 65] = Array.Zero()
+					pub65[0] = 0x04u8
+					var k: I64 = 0
+					for k < 32 {
+						pub65[1 + k] = xSlice[k]
+						pub65[33 + k] = ySlice[k]
+						k += 1
+					}
+					if !crypto.EcdsaP256VerifySha256(pub65.AsSlice(), message, signature) {
+						return .Err(WebAuthnError.New(.BadSignature, "ES256 signature verification failed"))
+					}
+					return .Ok(.())
+				}
+			}
+		}
+	}
+	let credKey = try ParseCosePublicKey(coseBytes)
+	if credKey.alg != expectedAlg {
+		return .Err(WebAuthnError.New(.BadSignature, "stored credential alg does not match COSE public key alg"))
+	}
+	VerifyParsedCoseSignatureSlice(credKey, message, signature)
+}
+
 fun VerifyParsedCoseSignature(key: ParsedCoseKey, message: List[U8], signature: List[U8]) -> Unit ! WebAuthnError {
 	VerifyParsedCoseSignatureSlice(key, message.AsSlice(), signature.AsSlice())
 }

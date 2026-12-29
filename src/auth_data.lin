@@ -5,6 +5,7 @@ import std.strings
 
 const MAX_CBOR_DEPTH: I64 = 32
 
+@Inline
 fun ReadCborArg(raw: Slice[U8], pos: I64, ai: U8) -> struct(U64, I64) ! WebAuthnError {
 	let rem = raw.Len() - pos
 	if ai < 24u8 {
@@ -170,6 +171,7 @@ fun SkipCborItem(raw: Slice[U8], start: I64, depth: I64) -> I64 ! WebAuthnError 
 	.Err(WebAuthnError.New(.InvalidCbor, "invalid CBOR simple/break byte"))
 }
 
+@Inline
 fun SkipCborMap(raw: Slice[U8], start: I64, notMapMsg: String) -> I64 ! WebAuthnError {
 	if start < 0 || start >= raw.Len() {
 		return .Err(WebAuthnError.New(.InvalidCbor, "truncated CBOR map"))
@@ -265,6 +267,39 @@ pub fun ParseAuthData(raw: Slice[U8]) -> ParsedAuthData ! WebAuthnError {
 		credentialId: credentialId
 		publicKeyCose: publicKeyCose
 	})
+}
+
+/// Zero-alloc validation of assertion `authenticatorData` (no attested credential data allowed).
+/// Returns `(flags, signCount)` on success while preserving all W3C WebAuthn §6.1 / §7.2 checks.
+fun ParseAssertionAuthDataHeader(raw: Slice[U8]) -> struct(U8, U32) ! WebAuthnError {
+	let totalLen = raw.Len()
+	if totalLen > MAX_AUTH_DATA_BYTES {
+		return .Err(WebAuthnError.New(.LimitExceeded, "authData exceeds maximum size"))
+	}
+	if totalLen < 37 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "authData too short (minimum 37 bytes)"))
+	}
+	let flags = raw[32]
+	if (flags & FLAG_BE) == 0u8 && (flags & FLAG_BS) != 0u8 {
+		return .Err(WebAuthnError.New(.InvalidCbor, "invalid authData flags: BS set without BE"))
+	}
+	let signCount = ReadBeU32(raw, 33)
+	if (flags & FLAG_AT) != 0u8 {
+		// Validate full attested structure first so malformed authData errors match ParseAuthData.
+		_ = try ParseAuthData(raw)
+		return .Err(WebAuthnError.New(.InvalidCbor, "assertion authData must not set AT flag"))
+	}
+	var pos: I64 = 37
+	if (flags & FLAG_ED) != 0u8 {
+		if pos >= totalLen {
+			return .Err(WebAuthnError.New(.InvalidCbor, "ED flag set but extension data is missing"))
+		}
+		pos = try SkipCborMap(raw, pos, "authenticator extensions must be a CBOR map")
+	}
+	if pos != totalLen {
+		return .Err(WebAuthnError.New(.InvalidCbor, "unexpected trailing bytes in authData"))
+	}
+	.Ok(.(flags, signCount))
 }
 
 /// Computes `SHA-256(rpId)` and compares it in constant time to `rpIdHash`.

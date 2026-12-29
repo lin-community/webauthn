@@ -2,14 +2,14 @@ English | [简体中文](README.zh-CN.md)
 
 # webauthn
 
-Pure-Lin W3C WebAuthn Level 2/3 (**Passkeys / FIDO2**) server-side verification library built on top of [`cbor`](https://github.com/lin-community/cbor), [`asn1`](https://github.com/lin-community/asn1), [`tls`](https://github.com/lin-community/tls), and `std.crypto`, for [Lin](https://github.com/linlang-dev/lin).
+Pure-Lin W3C WebAuthn Level 2/3 (**Passkeys / FIDO2**) server-side verification library built on top of [`cbor`](https://github.com/lin-community/cbor), [`asn1`](https://github.com/lin-community/asn1), and `std.crypto`, for [Lin](https://github.com/linlang-dev/lin).
 
 > **Security Disclaimer**: This library has **NOT** undergone an independent third-party security audit. Do not rely on it as the sole security boundary in high-assurance production systems without an independent review. Ensure your application enforces HTTPS/TLS, single-use server-side challenge storage with expiration, session binding, and an appropriate attestation trust policy.
 
 ## Requirements
 
-- Lin `>= 0.22.0`
-- Pure-Lin dependencies: `"lin-community/cbor" = ">=0.1.0"`, `"lin-community/asn1" = ">=0.1.2"`, `"lin-community/tls" = ">=0.5.0"`
+- Lin `>= 0.22.0-rc.1`
+- Pure-Lin dependencies: `"lin-community/cbor" = ">=0.1.0"`, `"lin-community/asn1" = ">=0.1.2"`
 
 ## Features
 
@@ -32,7 +32,7 @@ Add `webauthn` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/webauthn" = "0.2.2"
+"lin-community/webauthn" = "0.2.4"
 ```
 
 ## Quick Start
@@ -73,16 +73,16 @@ fun Demo() -> Unit ! webauthn.WebAuthnError {
   - `FinishRegistration(cfg: WebAuthnConfig, expectedChallenge: String, clientDataJson: String, attestationObjectCbor: Slice[U8]) -> StoredCredential ! WebAuthnError`
   - `FinishAssertion(cfg: WebAuthnConfig, expectedChallenge: String, cred: StoredCredential, clientDataJson: String, authData: Slice[U8], signature: Slice[U8]) -> U32 ! WebAuthnError`
 
-## Performance Baselines
+## Performance Benchmarks
 
-Measured after migrating to direct RFC 8949 CBOR/COSE parsing (`cbor >=0.1.0`) and `std.crypto` on `Lin 0.22.0` (`aarch64-macos`):
+Measured with `lin bench --opt speed --samples 5 --time 300ms .` on `Lin 0.22.0-rc.1` (`aarch64-macos`, Apple Silicon, **`0 unsafe`** across all `src/*.lin`), comparing `0.2.3` vs `0.2.4`:
 
-| Benchmark | Median / Time | Notes |
-| :--- | ---: | :--- |
-| `BenchParseAuthData` | `849.8 ns` | `84.2 MB/s`, `209 B`, `5 allocs` |
-| `BenchVerifyClientData` | `2.2 us` | `60.3 MB/s`, `769 B`, `4 allocs` |
-| `BenchVerifyAssertionEdDsa` | `1.0 ms` | `std.crypto.Ed25519Verify` |
-| `BenchGenerateChallenge` | `579.8 ns` | `52.6 MB/s`, `127 B`, `3 allocs` |
+| Benchmark | `0.2.3` Median (`B/op`, `allocs`) | `0.2.4` Median (`B/op`, `allocs`) | Speedup |
+| :--- | ---: | ---: | ---: |
+| `BenchVerifyClientData` | `2.4 us` (`769 B`, `4`) | **`500.3 ns`** (`0 B`, `0`) | **4.80x** |
+| `BenchVerifyAssertionEdDsa` | `305.8 us` (`1.5 KB`, `18`) | **`281.6 us`** (`0 B`, `0`) | **1.09x** (`18 -> 0` allocs) |
+| `BenchParseAuthData` | `835.4 ns` (`209 B`, `5`) | **`777.2 ns`** (`208 B`, `5`) | **1.07x** |
+| `BenchGenerateChallenge` | `532.8 ns` (`128 B`, `3`) | **`534.1 ns`** (`129 B`, `3`) | OS CSPRNG bound |
 
 ### Historical Baseline (`Lin 0.20.2`)
 

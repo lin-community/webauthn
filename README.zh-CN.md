@@ -2,14 +2,14 @@
 
 # webauthn（中文文档）
 
-基于 [Lin](https://github.com/linlang-dev/lin) 编写的纯 Lin W3C WebAuthn Level 2/3（**Passkeys / FIDO2**）服务端验证库，复用官方索引包 [`cbor`](https://github.com/lin-community/cbor)、[`asn1`](https://github.com/lin-community/asn1)、[`tls`](https://github.com/lin-community/tls) 与标准库 `std.crypto`。
+基于 [Lin](https://github.com/linlang-dev/lin) 编写的纯 Lin W3C WebAuthn Level 2/3（**Passkeys / FIDO2**）服务端验证库，复用官方索引包 [`cbor`](https://github.com/lin-community/cbor)、[`asn1`](https://github.com/lin-community/asn1) 与标准库 `std.crypto`。
 
 > **安全免责声明**：本库**尚未经过独立第三方安全审计**。在生产环境中请结合 HTTPS/TLS 传输保护、服务端单次有效且带过期时间的 Challenge 存储、会话绑定以及明确的 Attestation 信任策略使用，并自行评估安全风险。
 
 ## 环境要求
 
-- Lin `>= 0.22.0`
-- 纯 Lin 依赖：`"lin-community/cbor" = ">=0.1.0"`、`"lin-community/asn1" = ">=0.1.2"`、`"lin-community/tls" = ">=0.5.0"`
+- Lin `>= 0.22.0-rc.1`
+- 纯 Lin 依赖：`"lin-community/cbor" = ">=0.1.0"`、`"lin-community/asn1" = ">=0.1.2"`
 
 ## 核心能力
 
@@ -32,7 +32,7 @@
 
 ```toml
 [dependencies]
-"lin-community/webauthn" = "0.2.2"
+"lin-community/webauthn" = "0.2.4"
 ```
 
 ## 快速开始
@@ -73,16 +73,16 @@ fun Demo() -> Unit ! webauthn.WebAuthnError {
   - `FinishRegistration(cfg: WebAuthnConfig, expectedChallenge: String, clientDataJson: String, attestationObjectCbor: Slice[U8]) -> StoredCredential ! WebAuthnError`
   - `FinishAssertion(cfg: WebAuthnConfig, expectedChallenge: String, cred: StoredCredential, clientDataJson: String, authData: Slice[U8], signature: Slice[U8]) -> U32 ! WebAuthnError`
 
-## 性能基线
+## 性能基准（Performance Benchmarks）
 
-迁移至直连 RFC 8949 CBOR/COSE 解析（`cbor >=0.1.0`）与 `std.crypto` 后在 `Lin 0.22.0`（`aarch64-macos`）上的实测结果：
+在 `Lin 0.22.0-rc.1`（`aarch64-macos`，Apple Silicon，全部源码 **`0 unsafe`**）下执行 `lin bench --opt speed --samples 5 --time 300ms .` 实测（`0.2.3` vs `0.2.4`）：
 
-| 基准项 | 中位数 / 耗时 | 说明 |
-| :--- | ---: | :--- |
-| `BenchParseAuthData` | `849.8 ns` | `84.2 MB/s`、`209 B`、`5 allocs` |
-| `BenchVerifyClientData` | `2.2 us` | `60.3 MB/s`、`769 B`、`4 allocs` |
-| `BenchVerifyAssertionEdDsa` | `1.0 ms` | `std.crypto.Ed25519Verify` |
-| `BenchGenerateChallenge` | `579.8 ns` | `52.6 MB/s`、`127 B`、`3 allocs` |
+| 基准测试 | `0.2.3` 中位数（`B/op`, `allocs`） | `0.2.4` 中位数（`B/op`, `allocs`） | 提速 |
+| :--- | ---: | ---: | ---: |
+| `BenchVerifyClientData` | `2.4 us`（`769 B`, `4`） | **`500.3 ns`**（`0 B`, `0`） | **4.80x** |
+| `BenchVerifyAssertionEdDsa` | `305.8 us`（`1.5 KB`, `18`） | **`281.6 us`**（`0 B`, `0`） | **1.09x**（`18 -> 0` 次分配） |
+| `BenchParseAuthData` | `835.4 ns`（`209 B`, `5`） | **`777.2 ns`**（`208 B`, `5`） | **1.07x** |
+| `BenchGenerateChallenge` | `532.8 ns`（`128 B`, `3`） | **`534.1 ns`**（`129 B`, `3`） | 受 OS CSPRNG 系统调用主导 |
 
 ### 历史基线（`Lin 0.20.2`）
 
