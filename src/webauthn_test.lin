@@ -169,116 +169,6 @@ fun TestBuildEd25519SpkiDer(pub32: Slice[U8]) -> List[U8] {
 	asn1.EncodeSequence(body.AsSlice())
 }
 
-// WORKAROUND(lin): see C19 — keep concurrent --race test first in the test file.
-@When(BuildTarget.HAS_THREADS)
-@Test
-fun TestConcurrentVerificationRace(t: ^testing.Test) {
-	let kp = TestMakeEd25519KeyPair(0x11u8)
-	let cose = TestBuildCoseEd25519(kp.PublicKey())
-	let credId: List[U8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
-	let cred = StoredCredential{
-		credentialId: credId
-		publicKeyCose: cose
-		signCount: 1u32
-		alg: COSE_ALG_EDDSA
-	}
-	let origin = "https://app.example.com"
-	let challenge = "dGhpcy1pcy1hLXRlc3QtY2hhbGxlbmdlLTMyLWJ5dGVz"
-	let regChallenge = "cmVnLWNoYWxsZW5nZS0wMTIzNDU2Nzg5YWJjZGVmLTEy"
-	let cfg = WebAuthnConfig{
-		rpId: "app.example.com"
-		rpName: "Example App"
-		expectedOrigins: [origin]
-		requireUserVerification: true
-	}
-	let clientData = TestMakeClientData("webauthn.get", challenge, origin)
-	let authData = TestBuildAuthDataMinimal("app.example.com", FLAG_UP | FLAG_UV, 2u32)
-	let sig = TestEd25519SignData(kp, authData.AsSlice(), clientData)
-
-	let regClientData = TestMakeClientData("webauthn.create", regChallenge, origin)
-	let regAuthData = TestBuildAuthDataAttested(
-		"app.example.com",
-		FLAG_UP | FLAG_UV | FLAG_AT,
-		1u32,
-		credId.AsSlice(),
-		cose.AsSlice(),
-	)
-	let regSig = TestEd25519SignData(kp, regAuthData.AsSlice(), regClientData)
-	let packedStmt: List[cbor.CborMapEntry] = [
-		cbor.CborMapEntry{ key: .Text("alg"); val: .NegInt(COSE_ALG_EDDSA) },
-		cbor.CborMapEntry{ key: .Text("sig"); val: .Bytes(regSig) },
-	]
-	let attPacked = TestBuildAttestationObj("packed", packedStmt, regAuthData)
-	let attNone = TestBuildAttestationObj("none", [], regAuthData)
-
-	let h0 = spawn {
-		var okCount: I64 = 0
-		var i: I64 = 0
-		for i < 150 {
-			match FinishAssertion(cfg, challenge, cred, clientData, authData.AsSlice(), sig.AsSlice()) {
-				.Ok(nc) => if nc == 2u32 {
-					okCount += 1
-				}
-				.Err(_) => {}
-			}
-			i += 1
-		}
-		okCount
-	}
-	let h1 = spawn {
-		var okCount: I64 = 0
-		var i: I64 = 0
-		for i < 150 {
-			match FinishRegistration(cfg, regChallenge, regClientData, attPacked.AsSlice()) {
-				.Ok(c) => if c.alg == COSE_ALG_EDDSA {
-					okCount += 1
-				}
-				.Err(_) => {}
-			}
-			i += 1
-		}
-		okCount
-	}
-	let h2 = spawn {
-		var okCount: I64 = 0
-		var i: I64 = 0
-		for i < 150 {
-			match FinishRegistration(cfg, regChallenge, regClientData, attNone.AsSlice()) {
-				.Ok(c) => if c.signCount == 1u32 {
-					okCount += 1
-				}
-				.Err(_) => {}
-			}
-			i += 1
-		}
-		okCount
-	}
-	let h3 = spawn {
-		var okCount: I64 = 0
-		var i: I64 = 0
-		for i < 150 {
-			match ParseAuthData(authData.AsSlice()) {
-				.Ok(p) => if p.signCount == 2u32 {
-					match VerifyClientData(clientData, "webauthn.get", challenge, cfg.expectedOrigins) {
-						.Ok(_) => {
-							okCount += 1
-						}
-						.Err(_) => {}
-					}
-				}
-				.Err(_) => {}
-			}
-			i += 1
-		}
-		okCount
-	}
-
-	t.Equal(h0.Join(), 150)
-	t.Equal(h1.Join(), 150)
-	t.Equal(h2.Join(), 150)
-	t.Equal(h3.Join(), 150)
-}
-
 @Test
 fun TestGenerateChallengeFormatAndUniqueness(t: ^testing.Test) {
 	let c1 = match GenerateChallenge() {
@@ -669,4 +559,113 @@ fun TestHighIterationParseAndVerifyStress(t: ^testing.Test) {
 		i += 1
 	}
 	t.Equal(lastCount as I64, 1000)
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentVerificationRace(t: ^testing.Test) {
+	let kp = TestMakeEd25519KeyPair(0x11u8)
+	let cose = TestBuildCoseEd25519(kp.PublicKey())
+	let credId: List[U8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+	let cred = StoredCredential{
+		credentialId: credId
+		publicKeyCose: cose
+		signCount: 1u32
+		alg: COSE_ALG_EDDSA
+	}
+	let origin = "https://app.example.com"
+	let challenge = "dGhpcy1pcy1hLXRlc3QtY2hhbGxlbmdlLTMyLWJ5dGVz"
+	let regChallenge = "cmVnLWNoYWxsZW5nZS0wMTIzNDU2Nzg5YWJjZGVmLTEy"
+	let cfg = WebAuthnConfig{
+		rpId: "app.example.com"
+		rpName: "Example App"
+		expectedOrigins: [origin]
+		requireUserVerification: true
+	}
+	let clientData = TestMakeClientData("webauthn.get", challenge, origin)
+	let authData = TestBuildAuthDataMinimal("app.example.com", FLAG_UP | FLAG_UV, 2u32)
+	let sig = TestEd25519SignData(kp, authData.AsSlice(), clientData)
+
+	let regClientData = TestMakeClientData("webauthn.create", regChallenge, origin)
+	let regAuthData = TestBuildAuthDataAttested(
+		"app.example.com",
+		FLAG_UP | FLAG_UV | FLAG_AT,
+		1u32,
+		credId.AsSlice(),
+		cose.AsSlice(),
+	)
+	let regSig = TestEd25519SignData(kp, regAuthData.AsSlice(), regClientData)
+	let packedStmt: List[cbor.CborMapEntry] = [
+		cbor.CborMapEntry{ key: .Text("alg"); val: .NegInt(COSE_ALG_EDDSA) },
+		cbor.CborMapEntry{ key: .Text("sig"); val: .Bytes(regSig) },
+	]
+	let attPacked = TestBuildAttestationObj("packed", packedStmt, regAuthData)
+	let attNone = TestBuildAttestationObj("none", [], regAuthData)
+
+	let h0 = spawn {
+		var okCount: I64 = 0
+		var i: I64 = 0
+		for i < 150 {
+			match FinishAssertion(cfg, challenge, cred, clientData, authData.AsSlice(), sig.AsSlice()) {
+				.Ok(nc) => if nc == 2u32 {
+					okCount += 1
+				}
+				.Err(_) => {}
+			}
+			i += 1
+		}
+		okCount
+	}
+	let h1 = spawn {
+		var okCount: I64 = 0
+		var i: I64 = 0
+		for i < 150 {
+			match FinishRegistration(cfg, regChallenge, regClientData, attPacked.AsSlice()) {
+				.Ok(c) => if c.alg == COSE_ALG_EDDSA {
+					okCount += 1
+				}
+				.Err(_) => {}
+			}
+			i += 1
+		}
+		okCount
+	}
+	let h2 = spawn {
+		var okCount: I64 = 0
+		var i: I64 = 0
+		for i < 150 {
+			match FinishRegistration(cfg, regChallenge, regClientData, attNone.AsSlice()) {
+				.Ok(c) => if c.signCount == 1u32 {
+					okCount += 1
+				}
+				.Err(_) => {}
+			}
+			i += 1
+		}
+		okCount
+	}
+	let h3 = spawn {
+		var okCount: I64 = 0
+		var i: I64 = 0
+		for i < 150 {
+			match ParseAuthData(authData.AsSlice()) {
+				.Ok(p) => if p.signCount == 2u32 {
+					match VerifyClientData(clientData, "webauthn.get", challenge, cfg.expectedOrigins) {
+						.Ok(_) => {
+							okCount += 1
+						}
+						.Err(_) => {}
+					}
+				}
+				.Err(_) => {}
+			}
+			i += 1
+		}
+		okCount
+	}
+
+	t.Equal(h0.Join(), 150)
+	t.Equal(h1.Join(), 150)
+	t.Equal(h2.Join(), 150)
+	t.Equal(h3.Join(), 150)
 }
