@@ -8,7 +8,7 @@ Pure-Lin W3C WebAuthn Level 2/3 (**Passkeys / FIDO2**) server-side verification 
 
 ## Requirements
 
-- Lin `>= 0.22.0-rc.1`
+- Lin `>= 0.22.0`
 - Pure-Lin dependencies: `"lin-community/cbor" = ">=0.1.0"`, `"lin-community/asn1" = ">=0.1.2"`
 
 ## Features
@@ -32,7 +32,7 @@ Add `webauthn` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/webauthn" = "0.2.4"
+"lin-community/webauthn" = "^0.2.7"
 ```
 
 ## Quick Start

@@ -8,7 +8,7 @@
 
 ## 环境要求
 
-- Lin `>= 0.22.0-rc.1`
+- Lin `>= 0.22.0`
 - 纯 Lin 依赖：`"lin-community/cbor" = ">=0.1.0"`、`"lin-community/asn1" = ">=0.1.2"`
 
 ## 核心能力
@@ -32,7 +32,7 @@
 
 ```toml
 [dependencies]
-"lin-community/webauthn" = "0.2.4"
+"lin-community/webauthn" = "^0.2.7"
 ```
 
 ## 快速开始
